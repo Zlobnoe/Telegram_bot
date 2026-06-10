@@ -6,6 +6,18 @@ import math
 import operator
 import re
 
+# DoS guard: cap exponent magnitude so `10**10**10` can't build a giant integer
+# that exhausts CPU/memory. 1000 keeps results to at most a few thousand digits.
+MAX_EXPONENT = 1000
+
+
+def _safe_pow(base, exp):
+    """operator.pow with a guard against huge exponents (DoS protection)."""
+    if abs(exp) > MAX_EXPONENT:
+        raise ValueError(f"Exponent too large (max {MAX_EXPONENT})")
+    return operator.pow(base, exp)
+
+
 # safe operators
 OPERATORS = {
     ast.Add: operator.add,
@@ -14,7 +26,7 @@ OPERATORS = {
     ast.Div: operator.truediv,
     ast.FloorDiv: operator.floordiv,
     ast.Mod: operator.mod,
-    ast.Pow: operator.pow,
+    ast.Pow: _safe_pow,
     ast.USub: operator.neg,
     ast.UAdd: operator.pos,
 }

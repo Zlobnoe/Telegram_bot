@@ -114,7 +114,6 @@ async def main() -> None:
         BotCommand(command="skills", description="Список навыков"),
         BotCommand(command="calc", description="Калькулятор"),
         BotCommand(command="time", description="Текущее время"),
-        BotCommand(command="run", description="Выполнить Python код"),
         BotCommand(command="translate", description="Перевести текст"),
         BotCommand(command="summarize", description="Суммаризация текста"),
         BotCommand(command="sum", description="Суммаризация по URL"),
