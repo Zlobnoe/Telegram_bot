@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 
 import feedparser
 
+from bot.services.search import is_safe_url
+
 if TYPE_CHECKING:
     from bot.database.repository import Repository
 
@@ -30,6 +32,9 @@ def _entry_published_at(entry) -> datetime:
 
 async def fetch_feed(url: str) -> list[dict]:
     """Fetch and parse one RSS feed in a thread pool. Returns list of items."""
+    if not is_safe_url(url):
+        logger.warning("Blocked RSS fetch to non-public URL: %s", url)
+        return []
     loop = asyncio.get_running_loop()
     try:
         parsed = await loop.run_in_executor(None, feedparser.parse, url)

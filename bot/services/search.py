@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
+import socket
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -14,6 +17,30 @@ _executor = ThreadPoolExecutor(max_workers=3)
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
 }
+
+# Max redirect hops to follow while re-validating each target (SSRF guard).
+MAX_REDIRECTS = 5
+
+
+def is_safe_url(url: str) -> bool:
+    """Reject non-http(s) schemes and any host resolving to a private/internal IP.
+
+    Guards against SSRF: an approved user could otherwise make the bot fetch
+    cloud metadata (169.254.169.254), localhost services, or RFC1918 hosts.
+    """
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    try:
+        infos = socket.getaddrinfo(parsed.hostname, parsed.port or 80, proto=socket.IPPROTO_TCP)
+    except socket.gaierror:
+        return False
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if (ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_reserved or ip.is_multicast or ip.is_unspecified):
+            return False
+    return True
 
 
 def _search_sync(query: str, max_results: int = 5) -> list[dict]:
@@ -44,9 +71,22 @@ async def web_search(query: str, max_results: int = 5) -> list[dict]:
 async def fetch_page_text(url: str, max_chars: int = 3000) -> str:
     """Fetch a page and extract readable text."""
     try:
-        async with httpx.AsyncClient(headers=HEADERS, timeout=10, follow_redirects=True) as client:
-            resp = await client.get(url)
-            resp.raise_for_status()
+        # Follow redirects manually so every hop is re-validated against SSRF.
+        async with httpx.AsyncClient(headers=HEADERS, timeout=10, follow_redirects=False) as client:
+            current = url
+            for _ in range(MAX_REDIRECTS + 1):
+                if not is_safe_url(current):
+                    logger.warning("Blocked fetch to non-public URL: %s", current)
+                    return ""
+                resp = await client.get(current)
+                if resp.is_redirect and "location" in resp.headers:
+                    current = urljoin(current, resp.headers["location"])
+                    continue
+                resp.raise_for_status()
+                break
+            else:
+                logger.warning("Too many redirects fetching %s", url)
+                return ""
 
         soup = BeautifulSoup(resp.text, "html.parser")
 
