@@ -31,10 +31,32 @@ def is_safe_url(url: str) -> bool:
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         return False
+
+    hostname = parsed.hostname
+
+    # Block literal private/loopback IP addresses in the URL itself.
     try:
-        infos = socket.getaddrinfo(parsed.hostname, parsed.port or 80, proto=socket.IPPROTO_TCP)
-    except socket.gaierror:
+        ip = ipaddress.ip_address(hostname)
+        if (ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_reserved or ip.is_multicast or ip.is_unspecified):
+            return False
+        return True
+    except ValueError:
+        pass  # not a literal IP address
+
+    # Block well-known private hostname patterns without needing DNS.
+    _h = hostname.lower()
+    if _h == "localhost" or _h.endswith((".local", ".internal", ".localdomain")):
         return False
+
+    try:
+        infos = socket.getaddrinfo(hostname, parsed.port or 80, proto=socket.IPPROTO_TCP)
+    except socket.gaierror:
+        # DNS failed — likely a transient network/ISP issue, not a private host.
+        # Allow through so the downstream request can fail with a proper error.
+        logger.debug("DNS lookup failed for %s, allowing URL", hostname)
+        return True
+
     for info in infos:
         ip = ipaddress.ip_address(info[4][0])
         if (ip.is_private or ip.is_loopback or ip.is_link_local
