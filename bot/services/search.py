@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import logging
-import socket
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urljoin, urlparse
 
@@ -23,10 +22,11 @@ MAX_REDIRECTS = 5
 
 
 def is_safe_url(url: str) -> bool:
-    """Reject non-http(s) schemes and any host resolving to a private/internal IP.
+    """Reject non-http(s) schemes, literal private IPs, and known-private hostnames.
 
-    Guards against SSRF: an approved user could otherwise make the bot fetch
-    cloud metadata (169.254.169.254), localhost services, or RFC1918 hosts.
+    Does NOT do DNS resolution — VPN setups can resolve public domains to
+    private-range intercept IPs (e.g. 198.18.0.0/15), which would cause
+    false-positive blocks of legitimate feeds.
     """
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
@@ -34,7 +34,7 @@ def is_safe_url(url: str) -> bool:
 
     hostname = parsed.hostname
 
-    # Block literal private/loopback IP addresses in the URL itself.
+    # Block literal private/loopback/link-local IP addresses written directly in the URL.
     try:
         ip = ipaddress.ip_address(hostname)
         if (ip.is_private or ip.is_loopback or ip.is_link_local
@@ -42,26 +42,13 @@ def is_safe_url(url: str) -> bool:
             return False
         return True
     except ValueError:
-        pass  # not a literal IP address
+        pass  # not a literal IP — it's a hostname, proceed
 
-    # Block well-known private hostname patterns without needing DNS.
+    # Block well-known private hostname patterns.
     _h = hostname.lower()
     if _h == "localhost" or _h.endswith((".local", ".internal", ".localdomain")):
         return False
 
-    try:
-        infos = socket.getaddrinfo(hostname, parsed.port or 80, proto=socket.IPPROTO_TCP)
-    except socket.gaierror:
-        # DNS failed — likely a transient network/ISP issue, not a private host.
-        # Allow through so the downstream request can fail with a proper error.
-        logger.debug("DNS lookup failed for %s, allowing URL", hostname)
-        return True
-
-    for info in infos:
-        ip = ipaddress.ip_address(info[4][0])
-        if (ip.is_private or ip.is_loopback or ip.is_link_local
-                or ip.is_reserved or ip.is_multicast or ip.is_unspecified):
-            return False
     return True
 
 
