@@ -382,6 +382,39 @@ class LLMService:
             ddg_context = await search_and_fetch(user_message)
             return await self._chat_with_search_openai(user_id, user_message, ddg_context, on_chunk)
 
+    async def generate_ephemeral(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        user_id: int | None = None,
+        max_tokens: int = 900,
+    ) -> str:
+        """Stateless LLM call (for news digests / TL;DR) that does not pollute chat history."""
+        if self._gemini:
+            try:
+                text, tokens = await self._gemini.generate_ephemeral(
+                    system_prompt, user_prompt, max_tokens=max_tokens,
+                )
+                if user_id:
+                    await self._repo.log_api_usage(user_id, "chat", self._config.gemini_model, tokens)
+                return text
+            except Exception as e:
+                logger.warning("Gemini ephemeral failed (%s), falling back to OpenAI", e)
+
+        response = await self._client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            max_tokens=max_tokens,
+        )
+        text = (response.choices[0].message.content or "").strip()
+        tokens = response.usage.total_tokens if response.usage else len(text) // 4
+        if user_id:
+            await self._repo.log_api_usage(user_id, "chat", "gpt-4o-mini", tokens)
+        return text
+
     async def should_search(self, user_message: str) -> bool:
         """Ask LLM if web search is needed (pre-filtered by local heuristic)."""
         if not might_need_web_search(user_message):

@@ -92,6 +92,28 @@ _SECTIONS = {
             ("/summarize", "Суммаризация текста"),
         ],
     ),
+    "news": (
+        "📰 Новости",
+        [
+            ("/news [часы]", "ИИ-дайджест одним сообщением + пересказ по кнопке"),
+            ("/news_add <url/@канал/r/sub>", "Добавить RSS, Telegram-канал, YouTube или Reddit"),
+            ("/news_presets", "Каталог готовых источников"),
+            ("/news_sources", "Список подключённых источников"),
+            ("/news_mute <слова>", "Скрыть стоп-темы (через запятую)"),
+            ("/news_unmute <слово/id>", "Убрать стоп-слово"),
+            ("/news_remove <id>", "Удалить источник"),
+        ],
+    ),
+    "homelab": (
+        "🏠 Homelab (Transmission + Vikunja)",
+        [
+            ("/torrents", "Статус закачек Transmission (или скинь magnet / .torrent)"),
+            ("/tasks", "Открытые задачи Vikunja"),
+            ("/task <текст>", "Создать задачу (или ответь /task на сообщение)"),
+            ("/task projects", "Выбрать проект Vikunja по умолчанию"),
+            ("/task token <токен>", "Подключить API-токен Vikunja"),
+        ],
+    ),
     "vps": (
         "🖥 VPS-мониторинг",
         [
@@ -123,6 +145,10 @@ def _main_menu_kb() -> InlineKeyboardMarkup:
         [
             InlineKeyboardButton(text="📅 Календарь", callback_data="menu:calendar"),
             InlineKeyboardButton(text="💰 Финансы", callback_data="menu:finances"),
+        ],
+        [
+            InlineKeyboardButton(text="📰 Новости", callback_data="menu:news"),
+            InlineKeyboardButton(text="🏠 Homelab", callback_data="menu:homelab"),
         ],
         [
             InlineKeyboardButton(text="⚡ Скиллы", callback_data="menu:skills"),

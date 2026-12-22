@@ -117,12 +117,30 @@ CREATE TABLE IF NOT EXISTS news_items (
     title    TEXT NOT NULL,
     url      TEXT NOT NULL,
     source   TEXT NOT NULL DEFAULT '',
+    summary  TEXT NOT NULL DEFAULT '',
     liked    INTEGER DEFAULT NULL,
     shown_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS news_mutes (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id    INTEGER NOT NULL REFERENCES users(id),
+    keyword    TEXT NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(user_id, keyword)
+);
+
+CREATE TABLE IF NOT EXISTS vikunja_settings (
+    user_id            INTEGER PRIMARY KEY REFERENCES users(id),
+    base_url           TEXT NOT NULL DEFAULT '',
+    api_token          TEXT NOT NULL DEFAULT '',
+    default_project_id INTEGER NOT NULL DEFAULT 0,
+    default_project    TEXT NOT NULL DEFAULT ''
+);
+
 CREATE INDEX IF NOT EXISTS idx_news_sources_user ON news_sources(user_id);
 CREATE INDEX IF NOT EXISTS idx_news_items_user   ON news_items(user_id, shown_at);
+CREATE INDEX IF NOT EXISTS idx_news_mutes_user   ON news_mutes(user_id);
 
 CREATE TABLE IF NOT EXISTS vps_servers (
     id       INTEGER PRIMARY KEY AUTOINCREMENT,

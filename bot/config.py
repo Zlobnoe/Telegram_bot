@@ -37,6 +37,11 @@ class Config:
     tts_model: str = "gpt-4o-mini-tts"
     gemini_image_model: str = "gemini-2.5-flash-image"
     vps_retention_days: int = 7
+    transmission_rpc_url: str | None = None
+    transmission_user: str | None = None
+    transmission_password: str | None = None
+    vikunja_url: str | None = None
+    vikunja_api_token: str | None = None
 
     @classmethod
     def from_env(cls) -> Config:
@@ -85,4 +90,9 @@ class Config:
             tts_model=os.getenv("TTS_MODEL", "gpt-4o-mini-tts"),
             gemini_image_model=os.getenv("GEMINI_IMAGE_MODEL", "gemini-2.5-flash-image"),
             vps_retention_days=int(os.getenv("VPS_RETENTION_DAYS", "7")),
+            transmission_rpc_url=(os.getenv("TRANSMISSION_RPC_URL") or "").strip() or None,
+            transmission_user=(os.getenv("TRANSMISSION_USER") or "").strip() or None,
+            transmission_password=(os.getenv("TRANSMISSION_PASSWORD") or "").strip() or None,
+            vikunja_url=(os.getenv("VIKUNJA_URL") or "").strip() or None,
+            vikunja_api_token=(os.getenv("VIKUNJA_API_TOKEN") or "").strip() or None,
         )

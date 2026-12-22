@@ -157,7 +157,9 @@ class GCalDigestService:
             return ""
         from bot.services.news import get_news_for_user
         try:
-            articles = await get_news_for_user(user_id, self._repo, max_items=5)
+            articles = await get_news_for_user(
+                user_id, self._repo, max_items=5, hours=24, mark_shown=True,
+            )
         except Exception:
             logger.exception("Failed to fetch news for digest")
             return "📰 Не удалось загрузить новости"

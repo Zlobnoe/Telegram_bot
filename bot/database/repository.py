@@ -146,6 +146,13 @@ class Repository:
                 );
                 CREATE INDEX IF NOT EXISTS idx_vps_metrics ON vps_metrics(server_id, recorded_at);
             """)
+        # migration: add summary column to news_items if missing
+        cursor = await self._db.execute("PRAGMA table_info(news_items)")
+        news_cols = {row["name"] for row in await cursor.fetchall()}
+        if news_cols and "summary" not in news_cols:
+            await self._db.execute(
+                "ALTER TABLE news_items ADD COLUMN summary TEXT NOT NULL DEFAULT ''"
+            )
         await self._db.commit()
 
     async def close(self) -> None:
@@ -685,13 +692,23 @@ class Repository:
 
     # ── news items ────────────────────────────────────────
 
-    async def add_news_item(self, user_id: int, title: str, url: str, source: str) -> int:
+    async def add_news_item(
+        self, user_id: int, title: str, url: str, source: str, summary: str = "",
+    ) -> int:
         cursor = await self._db.execute(
-            "INSERT INTO news_items (user_id, title, url, source) VALUES (?, ?, ?, ?)",
-            (user_id, title, url, source),
+            "INSERT INTO news_items (user_id, title, url, source, summary) VALUES (?, ?, ?, ?, ?)",
+            (user_id, title, url, source, summary),
         )
         await self._db.commit()
         return cursor.lastrowid
+
+    async def get_news_item(self, item_id: int, user_id: int) -> dict | None:
+        cursor = await self._db.execute(
+            "SELECT * FROM news_items WHERE id = ? AND user_id = ?",
+            (item_id, user_id),
+        )
+        row = await cursor.fetchone()
+        return dict(row) if row else None
 
     async def set_news_feedback(self, item_id: int, user_id: int, liked: int) -> bool:
         """Set liked=1 or liked=0 for a news item."""
@@ -703,7 +720,7 @@ class Repository:
         return cursor.rowcount > 0
 
     async def get_disliked_sources(self, user_id: int, limit: int = 50) -> list[str]:
-        """Return source names the user has disliked at least once."""
+        """Return source names the user has disliked at least once (legacy)."""
         cursor = await self._db.execute(
             """SELECT DISTINCT source FROM news_items
                WHERE user_id = ? AND liked = 0 AND source != ''
@@ -711,6 +728,29 @@ class Repository:
             (user_id, limit),
         )
         return [r["source"] for r in await cursor.fetchall()]
+
+    async def get_news_source_scores(self, user_id: int, days: int = 60) -> dict[str, int]:
+        """Return net feedback score (+1 per like, -1 per dislike) per news source."""
+        cursor = await self._db.execute(
+            """SELECT source,
+                      SUM(CASE WHEN liked = 1 THEN 1 WHEN liked = 0 THEN -1 ELSE 0 END) AS score
+               FROM news_items
+               WHERE user_id = ? AND liked IS NOT NULL AND source != ''
+                 AND shown_at >= datetime('now', ?)
+               GROUP BY source""",
+            (user_id, f"-{days} days"),
+        )
+        return {r["source"]: int(r["score"] or 0) for r in await cursor.fetchall()}
+
+    async def get_recent_rated_news(self, user_id: int, liked: int, limit: int = 30) -> list[str]:
+        """Return titles of recent liked (1) or disliked (0) news items."""
+        cursor = await self._db.execute(
+            """SELECT title FROM news_items
+               WHERE user_id = ? AND liked = ?
+               ORDER BY shown_at DESC, id DESC LIMIT ?""",
+            (user_id, liked, limit),
+        )
+        return [r["title"] for r in await cursor.fetchall()]
 
     async def get_shown_urls_last_24h(self, user_id: int) -> set[str]:
         """Return URLs already shown to the user in the last 24 hours."""
@@ -720,6 +760,71 @@ class Repository:
             (user_id,),
         )
         return {r["url"] for r in await cursor.fetchall()}
+
+    # ── news mutes ────────────────────────────────────────
+
+    async def add_news_mute(self, user_id: int, keyword: str) -> bool:
+        kw = keyword.strip().lower()
+        if not kw:
+            return False
+        cursor = await self._db.execute(
+            "INSERT OR IGNORE INTO news_mutes (user_id, keyword) VALUES (?, ?)",
+            (user_id, kw),
+        )
+        await self._db.commit()
+        return cursor.rowcount > 0
+
+    async def list_news_mutes(self, user_id: int) -> list[dict]:
+        cursor = await self._db.execute(
+            "SELECT * FROM news_mutes WHERE user_id = ? ORDER BY id",
+            (user_id,),
+        )
+        return [dict(r) for r in await cursor.fetchall()]
+
+    async def delete_news_mute(self, user_id: int, id_or_kw: str) -> bool:
+        val = id_or_kw.strip()
+        if val.isdigit():
+            cursor = await self._db.execute(
+                "DELETE FROM news_mutes WHERE id = ? AND user_id = ?",
+                (int(val), user_id),
+            )
+        else:
+            cursor = await self._db.execute(
+                "DELETE FROM news_mutes WHERE keyword = ? AND user_id = ?",
+                (val.lower(), user_id),
+            )
+        await self._db.commit()
+        return cursor.rowcount > 0
+
+    # ── vikunja settings ──────────────────────────────────
+
+    async def get_vikunja_settings(self, user_id: int) -> dict | None:
+        cursor = await self._db.execute(
+            "SELECT * FROM vikunja_settings WHERE user_id = ?", (user_id,),
+        )
+        row = await cursor.fetchone()
+        return dict(row) if row else None
+
+    async def upsert_vikunja_settings(
+        self,
+        user_id: int,
+        base_url: str,
+        api_token: str,
+        default_project_id: int = 0,
+        default_project: str = "",
+    ) -> None:
+        await self._db.execute(
+            """INSERT INTO vikunja_settings
+                   (user_id, base_url, api_token, default_project_id, default_project)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(user_id) DO UPDATE SET
+                   base_url=excluded.base_url,
+                   api_token=excluded.api_token,
+                   default_project_id=excluded.default_project_id,
+                   default_project=excluded.default_project""",
+            (user_id, base_url, api_token, default_project_id, default_project),
+        )
+        await self._db.commit()
 
     # ── vps servers ────────────────────────────────────────
 

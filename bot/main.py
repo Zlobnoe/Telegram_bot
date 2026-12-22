@@ -18,10 +18,12 @@ from bot.services.reminder import ReminderService
 from bot.services.gcal import create_gcal_service, create_gcal_registry
 from bot.services.gcal_digest import GCalDigestService
 from bot.services.http import close_http_client
+from bot.services.transmission import TransmissionService
+from bot.services.vikunja import VikunjaService
 from bot.services.weather import WeatherService
 from bot.services.vps_monitor import VpsMonitorService
 from bot.middleware.auth import AuthMiddleware
-from bot.handlers import commands, chat, voice, image, admin, vision, web, skills, reminder, summarize, memory, gcal, expenses, weather, news, vps as vps_handler
+from bot.handlers import commands, chat, voice, image, admin, vision, web, skills, reminder, summarize, memory, gcal, expenses, weather, news, torrents, tasks, vps as vps_handler
 
 logging.basicConfig(
     level=logging.INFO,
@@ -77,12 +79,29 @@ async def main() -> None:
     gcal_registry = create_gcal_registry(config.google_credentials_path, config.timezone)
     dp["gcal_registry"] = gcal_registry
 
+    # homelab integrations (Transmission + Vikunja)
+    transmission_service = (
+        TransmissionService(
+            config.transmission_rpc_url,
+            user=config.transmission_user,
+            password=config.transmission_password,
+            bot=bot,
+            admin_id=config.admin_id,
+        )
+        if config.transmission_rpc_url else None
+    )
+    vikunja_service = VikunjaService()
+    dp["transmission"] = transmission_service
+    dp["vikunja"] = vikunja_service
+
     # reminder scheduler
     reminder_service = ReminderService(bot, repo)
 
     # register routers (order matters)
     dp.include_router(admin.router)      # callbacks + admin commands
     dp.include_router(vps_handler.router)  # /vps — server monitoring
+    dp.include_router(torrents.router)   # /torrents, /tr, magnet links, .torrent files
+    dp.include_router(tasks.router)      # /tasks, /task, forwarded messages -> Vikunja
     dp.include_router(expenses.router)   # /exp, /week, /year, /budget, /newweek, /fexport
     dp.include_router(commands.router)   # /start, /reset, etc.
     dp.include_router(gcal.router)       # /gcal
@@ -130,10 +149,15 @@ async def main() -> None:
         BotCommand(command="weather", description="Прогноз погоды"),
         BotCommand(command="exp_latest", description="Последние расходы"),
         BotCommand(command="delexp", description="Удалить расход"),
-        BotCommand(command="news", description="Свежие новости из RSS"),
-        BotCommand(command="news_add", description="Добавить RSS-источник"),
-        BotCommand(command="news_sources", description="Список RSS-источников"),
-        BotCommand(command="news_remove", description="Удалить RSS-источник"),
+        BotCommand(command="news", description="ИИ-дайджест новостей"),
+        BotCommand(command="news_add", description="Добавить RSS / @канал / YouTube / Reddit"),
+        BotCommand(command="news_presets", description="Каталог готовых источников новостей"),
+        BotCommand(command="news_sources", description="Список источников новостей"),
+        BotCommand(command="news_mute", description="Стоп-слова и скрытые темы новостей"),
+        BotCommand(command="news_remove", description="Удалить источник новостей"),
+        BotCommand(command="torrents", description="Закачки Transmission"),
+        BotCommand(command="tasks", description="Задачи Vikunja"),
+        BotCommand(command="task", description="Создать задачу в Vikunja"),
         BotCommand(command="vps", description="Мониторинг серверов"),
     ])
 
@@ -146,6 +170,8 @@ async def main() -> None:
     gcal_digest.start()
 
     reminder_service.start()
+    if transmission_service is not None:
+        transmission_service.start()
 
     # VPS monitoring (starts only if asyncssh is available)
     vps_monitor = VpsMonitorService(bot, repo, config)
@@ -160,6 +186,8 @@ async def main() -> None:
     finally:
         await gcal_digest.stop()
         await reminder_service.stop()
+        if transmission_service is not None:
+            await transmission_service.stop()
         await vps_monitor.stop()
         await close_http_client()
         await repo.close()

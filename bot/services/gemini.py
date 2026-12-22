@@ -364,6 +364,29 @@ class GeminiService:
 
         return assistant_text
 
+    # ── ephemeral (stateless) generation ─────────────────────────
+
+    async def generate_ephemeral(
+        self, system_prompt: str, user_prompt: str, max_tokens: int = 900,
+    ) -> tuple[str, int]:
+        """Run a stateless generation without touching conversation history."""
+        async def _gen(client):
+            return await client.aio.models.generate_content(
+                model=self._config.gemini_model,
+                contents=user_prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_prompt,
+                    max_output_tokens=max_tokens,
+                ),
+            )
+        response = await self._call_with_rotation(_gen)
+        text = _extract_text(response)
+        tokens_used = (
+            response.usage_metadata.total_token_count
+            if response.usage_metadata else len(text) // 4
+        )
+        return text, tokens_used
+
     # ── should_search ────────────────────────────────────────────
 
     async def should_search(self, user_message: str) -> bool:
