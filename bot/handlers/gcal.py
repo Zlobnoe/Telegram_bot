@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import asyncio
+import html
 import json
 import logging
+import os
 import re
 import tempfile
 from datetime import datetime, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from aiogram import Router, F
@@ -16,7 +20,7 @@ from openai import AsyncOpenAI
 
 from bot.config import Config
 from bot.database.repository import Repository
-from bot.services.gcal import GCalRegistry, GCalService
+from bot.services.gcal import GCalRegistry, GCalService, event_sort_key, format_event_html
 from bot.services.stt import STTService
 
 logger = logging.getLogger(__name__)
@@ -59,16 +63,37 @@ Rules:
 """
 
 
-async def _get_user_gcal(
+async def _get_user_gcals(
     user_id: int, repo: Repository, registry: GCalRegistry | None,
-) -> GCalService | None:
-    """Return the active GCalService for the user, or None if not set up."""
+) -> list[tuple[dict, GCalService]]:
+    """Return all configured (calendar_row, GCalService) pairs for the user."""
+    if registry is None:
+        return []
+    cals = await repo.list_user_calendars(user_id)
+    return [(cal, registry.get_service(cal["calendar_id"])) for cal in cals]
+
+
+async def _get_active_user_gcal(
+    user_id: int, repo: Repository, registry: GCalRegistry | None,
+) -> tuple[dict, GCalService] | None:
+    """Return (calendar_row, GCalService) for the user's active calendar."""
     if registry is None:
         return None
     cal = await repo.get_active_user_calendar(user_id)
     if cal is None:
-        return None
-    return registry.get_service(cal["calendar_id"])
+        cals = await repo.list_user_calendars(user_id)
+        if not cals:
+            return None
+        cal = cals[0]
+    return cal, registry.get_service(cal["calendar_id"])
+
+
+async def _get_user_gcal(
+    user_id: int, repo: Repository, registry: GCalRegistry | None,
+) -> GCalService | None:
+    """Return the active GCalService for the user, or None if not set up."""
+    active = await _get_active_user_gcal(user_id, repo, registry)
+    return active[1] if active else None
 
 
 async def _parse_natural(text: str, config: Config) -> dict | None:
@@ -96,27 +121,29 @@ async def _parse_natural(text: str, config: Config) -> dict | None:
         return None
 
 
-def _format_event(ev: dict) -> str:
-    start = ev.get("start", {})
-    dt_str = start.get("dateTime", start.get("date", ""))
-    try:
-        dt = datetime.fromisoformat(dt_str.replace("Z", "+00:00"))
-        time_str = dt.strftime("%H:%M")
-    except (ValueError, AttributeError):
-        time_str = dt_str
-
-    summary = ev.get("summary", "(без названия)")
-    eid = ev.get("id", "")
-    short_id = eid[:8] if eid else ""
-    return f"  {time_str} — {summary}  <code>{short_id}</code>"
+def _format_event(
+    ev: dict,
+    tz_name: str = "UTC",
+    *,
+    show_date: bool = False,
+    show_cal: bool = False,
+) -> str:
+    return format_event_html(ev, tz_name, show_date=show_date, show_cal=show_cal, show_id=True)
 
 
-def _format_events(events: list[dict], title: str) -> str:
+def _format_events(
+    events: list[dict],
+    title: str,
+    tz_name: str = "UTC",
+    *,
+    show_date: bool = False,
+    show_cal: bool = False,
+) -> str:
     if not events:
         return f"{title}\n  Нет событий"
     lines = [title]
     for ev in events:
-        lines.append(_format_event(ev))
+        lines.append(_format_event(ev, tz_name, show_date=show_date, show_cal=show_cal))
     return "\n".join(lines)
 
 
@@ -158,11 +185,13 @@ async def _handle_list_calendars(
     for cal in cals:
         active_mark = " ✅" if cal["is_active"] else ""
         lines.append(
-            f"  <b>{cal['id']}.</b> {cal['name']}{active_mark}\n"
-            f"       <code>{cal['calendar_id']}</code>"
+            f"  <b>{cal['id']}.</b> {html.escape(cal['name'])}{active_mark}\n"
+            f"       <code>{html.escape(cal['calendar_id'])}</code>"
         )
     lines.append(
-        "\n/gcal usecal &lt;id&gt; — выбрать активный\n"
+        "\nВсе добавленные календари выводятся вместе в расписании и утренней сводке.\n"
+        "Календарь с ✅ используется по умолчанию для создания новых событий.\n\n"
+        "/gcal usecal &lt;id&gt; — выбрать основной для добавления\n"
         "/gcal delcal &lt;id&gt; — удалить"
     )
     await message.answer("\n".join(lines), parse_mode="HTML")
@@ -210,16 +239,17 @@ async def _handle_add_calendar(
 
     # Activate if this is the first calendar
     cals = await repo.list_user_calendars(message.from_user.id)
+    safe_name = html.escape(name)
     if len(cals) == 1:
         await repo.set_active_user_calendar(message.from_user.id, row_id)
         await message.answer(
-            f"✅ Календарь «{name}» добавлен и выбран как активный.",
+            f"✅ Календарь «{safe_name}» добавлен и выбран как основной.",
             parse_mode="HTML",
         )
     else:
         await message.answer(
-            f"✅ Календарь «{name}» добавлен.\n"
-            f"Чтобы сделать его активным: /gcal usecal {row_id}",
+            f"✅ Календарь «{safe_name}» добавлен и уже включён в общий вывод событий.\n"
+            f"Чтобы сделать его основным для создания новых событий: /gcal usecal {row_id}",
             parse_mode="HTML",
         )
 
@@ -294,18 +324,21 @@ async def cmd_gcal(
         await _handle_del_calendar(message, repo, args)
         return
 
-    # All other subcommands require an active calendar
-    gcal = await _get_user_gcal(message.from_user.id, repo, gcal_registry)
-    if gcal is None:
+    # All other subcommands require at least one configured calendar
+    gcals = await _get_user_gcals(message.from_user.id, repo, gcal_registry)
+    active = await _get_active_user_gcal(message.from_user.id, repo, gcal_registry)
+    if not gcals or active is None:
         if gcal_registry is None:
             await message.answer(NOT_CONFIGURED)
         else:
             await message.answer(NO_ACTIVE_CALENDAR)
         return
 
+    active_cal, active_gcal = active
+
     # /gcal with no args — show today + enter waiting state
     if not sub:
-        await _show_events(message, gcal, "today")
+        await _show_events(message, gcals, "today")
         await state.set_state(GCalState.waiting)
         await message.answer(
             "Отправьте текстом или голосом что сделать с календарём.\n"
@@ -333,11 +366,11 @@ async def cmd_gcal(
         elif ll.startswith("add "):
             add_lines.append(line[4:].strip())
     if len(add_lines) > 1:
-        await _handle_bulk_add(message, gcal, add_lines)
+        await _handle_bulk_add(message, active_gcal, add_lines)
         return
 
     # Direct subcommands (no FSM needed)
-    await _process_gcal_input(message, state, config, gcal, sub)
+    await _process_gcal_input(message, state, config, gcals, active_cal, active_gcal, sub)
 
 
 @router.message(Command("gcal_calendars"))
@@ -353,11 +386,11 @@ async def cmd_gcal_tomorrow(
     message: Message, repo: Repository,
     gcal_registry: GCalRegistry | None = None,
 ) -> None:
-    gcal = await _get_user_gcal(message.from_user.id, repo, gcal_registry)
-    if gcal is None:
+    gcals = await _get_user_gcals(message.from_user.id, repo, gcal_registry)
+    if not gcals:
         await message.answer(NOT_CONFIGURED if gcal_registry is None else NO_ACTIVE_CALENDAR)
         return
-    await _show_events(message, gcal, "tomorrow")
+    await _show_events(message, gcals, "tomorrow")
 
 
 @router.message(Command("gcal_week"))
@@ -365,11 +398,11 @@ async def cmd_gcal_week(
     message: Message, repo: Repository,
     gcal_registry: GCalRegistry | None = None,
 ) -> None:
-    gcal = await _get_user_gcal(message.from_user.id, repo, gcal_registry)
-    if gcal is None:
+    gcals = await _get_user_gcals(message.from_user.id, repo, gcal_registry)
+    if not gcals:
         await message.answer(NOT_CONFIGURED if gcal_registry is None else NO_ACTIVE_CALENDAR)
         return
-    await _show_events(message, gcal, "week")
+    await _show_events(message, gcals, "week")
 
 
 @router.message(Command("cancel"), StateFilter(GCalState.waiting))
@@ -383,24 +416,29 @@ async def gcal_voice(
     message: Message, state: FSMContext, config: Config, repo: Repository,
     gcal_registry: GCalRegistry | None = None, stt: STTService | None = None,
 ) -> None:
-    gcal = await _get_user_gcal(message.from_user.id, repo, gcal_registry)
-    if gcal is None or stt is None:
+    gcals = await _get_user_gcals(message.from_user.id, repo, gcal_registry)
+    active = await _get_active_user_gcal(message.from_user.id, repo, gcal_registry)
+    if not gcals or active is None or stt is None:
         await state.clear()
         return
 
     typing = await message.answer("🎤 Распознаю...")
+    fd, ogg_path = tempfile.mkstemp(suffix=".ogg")
+    os.close(fd)
     try:
         file = await message.bot.get_file(message.voice.file_id)
-        ogg_path = tempfile.mktemp(suffix=".ogg")
         await message.bot.download_file(file.file_path, ogg_path)
         text = await stt.transcribe(ogg_path)
     except Exception:
         logger.exception("Voice transcription error in gcal")
         await typing.edit_text("Не удалось распознать голосовое сообщение.")
         return
+    finally:
+        Path(ogg_path).unlink(missing_ok=True)
 
-    await typing.edit_text(f"🎤 <i>{text}</i>\n\n⏳ Обрабатываю...", parse_mode="HTML")
-    await _process_gcal_input(message, state, config, gcal, text)
+    await typing.edit_text(f"🎤 <i>{html.escape(text)}</i>\n\n⏳ Обрабатываю...", parse_mode="HTML")
+    active_cal, active_gcal = active
+    await _process_gcal_input(message, state, config, gcals, active_cal, active_gcal, text)
 
 
 @router.message(StateFilter(GCalState.waiting), F.text)
@@ -408,43 +446,49 @@ async def gcal_text(
     message: Message, state: FSMContext, config: Config, repo: Repository,
     gcal_registry: GCalRegistry | None = None,
 ) -> None:
-    gcal = await _get_user_gcal(message.from_user.id, repo, gcal_registry)
-    if gcal is None:
+    gcals = await _get_user_gcals(message.from_user.id, repo, gcal_registry)
+    active = await _get_active_user_gcal(message.from_user.id, repo, gcal_registry)
+    if not gcals or active is None:
         await state.clear()
         return
 
-    await _process_gcal_input(message, state, config, gcal, message.text.strip())
+    active_cal, active_gcal = active
+    await _process_gcal_input(message, state, config, gcals, active_cal, active_gcal, message.text.strip())
 
 
 async def _process_gcal_input(
     message: Message, state: FSMContext, config: Config,
-    gcal: GCalService, text: str,
+    gcals: list[tuple[dict, GCalService]],
+    active_cal: dict,
+    active_gcal: GCalService,
+    text: str,
 ) -> None:
     """Process calendar input — exact commands or natural language."""
     sub_lower = text.lower()
+    cal_name = active_cal["name"] if len(gcals) > 1 else None
 
     if sub_lower in ("tomorrow", "завтра"):
-        await _show_events(message, gcal, "tomorrow")
+        await _show_events(message, gcals, "tomorrow")
         await state.clear()
         return
 
     if sub_lower in ("week", "неделя", "неделю"):
-        await _show_events(message, gcal, "week")
+        await _show_events(message, gcals, "week")
         await state.clear()
         return
 
     if sub_lower in ("today", "сегодня"):
-        await _show_events(message, gcal, "today")
+        await _show_events(message, gcals, "today")
         await state.clear()
         return
 
     if text.startswith("add "):
-        await _handle_add(message, gcal, text[4:].strip())
+        await _handle_add(message, active_gcal, text[4:].strip(), cal_name=cal_name)
         await state.clear()
         return
 
     if text.startswith("del "):
-        await _handle_del(message, gcal, text[4:].strip())
+        await _handle_del(message, gcals, text[4:].strip())
         await state.clear()
         return
 
@@ -462,7 +506,7 @@ async def _process_gcal_input(
     action = parsed["action"]
 
     if action == "view":
-        await _show_events(message, gcal, parsed.get("period", "today"))
+        await _show_events(message, gcals, parsed.get("period", "today"))
         await state.clear()
         return
 
@@ -486,19 +530,22 @@ async def _process_gcal_input(
         else:
             end = start + timedelta(hours=1)
 
-        await _create_event(message, gcal, summary, start, end)
+        await _create_event(message, active_gcal, summary, start, end, cal_name=cal_name)
         await state.clear()
         return
 
     if action == "delete":
         event_id = parsed.get("event_id", "")
-        await _handle_del(message, gcal, event_id)
+        await _handle_del(message, gcals, event_id)
         await state.clear()
         return
 
 
-async def _show_events(message: Message, gcal: GCalService, period: str) -> None:
-    today = _today(gcal.timezone)
+async def _show_events(
+    message: Message, gcals: list[tuple[dict, GCalService]], period: str,
+) -> None:
+    tz_name = gcals[0][1].timezone
+    today = _today(tz_name)
     if period == "tomorrow":
         date_from, date_to, title = today + timedelta(days=1), today + timedelta(days=2), "📅 <b>Завтра:</b>"
     elif period == "week":
@@ -506,17 +553,43 @@ async def _show_events(message: Message, gcal: GCalService, period: str) -> None
     else:
         date_from, date_to, title = today, today + timedelta(days=1), "📅 <b>Сегодня:</b>"
 
-    try:
-        events = await gcal.get_events(date_from, date_to)
-    except Exception as e:
-        logger.exception("Failed to get events")
-        await message.answer(f"Ошибка при получении событий: {e}")
+    results = await asyncio.gather(
+        *(svc.get_events(date_from, date_to) for _, svc in gcals),
+        return_exceptions=True,
+    )
+
+    merged: list[dict] = []
+    failed: list[tuple[str, BaseException]] = []
+    for (cal, _), res in zip(gcals, results):
+        if isinstance(res, BaseException):
+            logger.error("Failed to get events for calendar %s", cal.get("name"), exc_info=res)
+            failed.append((cal.get("name", ""), res))
+        else:
+            for ev in res:
+                merged.append({**ev, "_cal_name": cal.get("name", "")})
+
+    if len(failed) == len(gcals):
+        await message.answer(f"Ошибка при получении событий: {failed[0][1]}")
         return
-    await message.answer(_format_events(events, title), parse_mode="HTML")
+
+    merged.sort(key=lambda e: event_sort_key(e, tz_name))
+    text = _format_events(
+        merged,
+        title,
+        tz_name,
+        show_date=(period == "week"),
+        show_cal=(len(gcals) > 1),
+    )
+    if failed:
+        warn_names = ", ".join(f"«{html.escape(name)}»" for name, _ in failed)
+        text += f"\n\n⚠️ Не удалось загрузить: {warn_names}"
+
+    await message.answer(text, parse_mode="HTML")
 
 
 async def _create_event(
     message: Message, gcal: GCalService, summary: str, start: datetime, end: datetime,
+    *, cal_name: str | None = None,
 ) -> None:
     try:
         event = await gcal.create_event(summary, start, end)
@@ -524,11 +597,12 @@ async def _create_event(
         logger.exception("Failed to create event")
         await message.answer(f"Ошибка при создании события: {e}")
         return
-    eid = event.get("id", "")[:8]
+    eid = html.escape(str(event.get("id", ""))[:8])
+    cal_line = f"\n  Календарь: <b>{html.escape(cal_name)}</b>" if cal_name else ""
     await message.answer(
         f"✅ Событие создано!\n"
         f"  {start.strftime('%Y-%m-%d %H:%M')} — {end.strftime('%H:%M')}\n"
-        f"  {summary}\n"
+        f"  {html.escape(summary)}{cal_line}\n"
         f"  ID: <code>{eid}</code>",
         parse_mode="HTML",
     )
@@ -589,7 +663,9 @@ async def _handle_bulk_add(message: Message, gcal: GCalService, args_list: list[
     await status.edit_text("\n".join(lines), parse_mode="HTML")
 
 
-async def _handle_add(message: Message, gcal: GCalService, args: str) -> None:
+async def _handle_add(
+    message: Message, gcal: GCalService, args: str, *, cal_name: str | None = None,
+) -> None:
     m = re.match(
         r"(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})(?:-(\d{2}:\d{2}))?\s+(.+)",
         args,
@@ -618,34 +694,62 @@ async def _handle_add(message: Message, gcal: GCalService, args: str) -> None:
     else:
         end = start + timedelta(hours=1)
 
-    await _create_event(message, gcal, summary, start, end)
+    await _create_event(message, gcal, summary, start, end, cal_name=cal_name)
 
 
-async def _handle_del(message: Message, gcal: GCalService, event_id: str) -> None:
+async def _handle_del(
+    message: Message, gcals: list[tuple[dict, GCalService]], event_id: str,
+) -> None:
     if not event_id:
         await message.answer("Использование: /gcal del <id>")
         return
 
-    today = _today(gcal.timezone)
-    try:
-        events = await gcal.get_events(today - timedelta(days=30), today + timedelta(days=60))
-    except Exception as e:
-        logger.exception("Failed to search events for deletion")
-        await message.answer(f"Ошибка при поиске события: {e}")
-        return
+    tz_name = gcals[0][1].timezone
+    today = _today(tz_name)
+    results = await asyncio.gather(
+        *(svc.get_events(today - timedelta(days=30), today + timedelta(days=60)) for _, svc in gcals),
+        return_exceptions=True,
+    )
 
     full_id = None
-    for ev in events:
-        if ev.get("id", "").startswith(event_id):
-            full_id = ev["id"]
+    target_cal: dict | None = None
+    target_svc: GCalService | None = None
+    errors: list[BaseException] = []
+
+    for (cal, svc), res in zip(gcals, results):
+        if isinstance(res, BaseException):
+            logger.error("Failed to search events for deletion in %s", cal.get("name"), exc_info=res)
+            errors.append(res)
+            continue
+        for ev in res:
+            if ev.get("id", "").startswith(event_id):
+                full_id = ev["id"]
+                target_cal = cal
+                target_svc = svc
+                break
+        if full_id:
             break
 
     if not full_id:
-        await message.answer(f"Событие с ID <code>{event_id}</code> не найдено.", parse_mode="HTML")
+        if len(errors) == len(gcals):
+            await message.answer(f"Ошибка при поиске события: {errors[0]}")
+            return
+        await message.answer(
+            f"Событие с ID <code>{html.escape(event_id)}</code> не найдено.",
+            parse_mode="HTML",
+        )
         return
 
-    ok = await gcal.delete_event(full_id)
+    ok = await target_svc.delete_event(full_id)
     if ok:
-        await message.answer(f"🗑 Событие <code>{event_id}</code> удалено.", parse_mode="HTML")
+        cal_suffix = (
+            f" из «{html.escape(target_cal['name'])}»"
+            if (len(gcals) > 1 and target_cal)
+            else ""
+        )
+        await message.answer(
+            f"🗑 Событие <code>{html.escape(event_id)}</code> удалено{cal_suffix}.",
+            parse_mode="HTML",
+        )
     else:
         await message.answer("Не удалось удалить событие.")

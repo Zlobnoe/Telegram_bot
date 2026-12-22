@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import os
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
@@ -11,6 +13,81 @@ from googleapiclient.discovery import build
 logger = logging.getLogger(__name__)
 
 SCOPES = ["https://www.googleapis.com/auth/calendar"]
+
+
+def event_sort_key(ev: dict, tz_name: str = "UTC") -> tuple[datetime, int, str]:
+    """Chronological sort key for Google Calendar events in the target timezone.
+
+    All-day events (start.date) sort before timed events on the same day.
+    """
+    tz = ZoneInfo(tz_name)
+    start = ev.get("start", {})
+    summary = str(ev.get("summary") or "")
+
+    dt_str = start.get("dateTime")
+    if dt_str:
+        try:
+            dt = datetime.fromisoformat(dt_str.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=tz)
+            else:
+                dt = dt.astimezone(tz)
+            return (dt, 1, summary)
+        except (ValueError, AttributeError):
+            pass
+
+    date_str = start.get("date")
+    if date_str:
+        try:
+            d = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=tz)
+            return (d, 0, summary)
+        except (ValueError, AttributeError):
+            pass
+
+    return (datetime.max.replace(tzinfo=tz), 2, summary)
+
+
+def format_event_html(
+    ev: dict,
+    tz_name: str = "UTC",
+    *,
+    show_date: bool = False,
+    show_cal: bool = False,
+    show_id: bool = True,
+) -> str:
+    """Format a single Google Calendar event as an HTML-safe line."""
+    tz = ZoneInfo(tz_name)
+    start = ev.get("start", {})
+
+    dt_str = start.get("dateTime")
+    date_str = start.get("date")
+    if dt_str:
+        try:
+            dt = datetime.fromisoformat(dt_str.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=tz)
+            else:
+                dt = dt.astimezone(tz)
+            time_str = dt.strftime("%d.%m %H:%M") if show_date else dt.strftime("%H:%M")
+        except (ValueError, AttributeError):
+            time_str = html.escape(str(dt_str))
+    elif date_str:
+        try:
+            d = datetime.strptime(date_str, "%Y-%m-%d")
+            time_str = f"{d.strftime('%d.%m')} весь день" if show_date else "весь день"
+        except (ValueError, AttributeError):
+            time_str = html.escape(str(date_str))
+    else:
+        time_str = ""
+
+    summary = html.escape(str(ev.get("summary") or "(без названия)"))
+    cal_name = ev.get("_cal_name") or ""
+    cal_part = f" <i>[{html.escape(str(cal_name))}]</i>" if (show_cal and cal_name) else ""
+
+    eid = str(ev.get("id") or "")
+    id_part = f"  <code>{html.escape(eid[:8])}</code>" if (show_id and eid) else ""
+
+    return f"  {time_str} — {summary}{cal_part}{id_part}"
 
 
 class GCalService:

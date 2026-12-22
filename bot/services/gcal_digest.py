@@ -10,7 +10,7 @@ from aiogram import Bot
 
 from bot.config import Config
 from bot.database.repository import Repository
-from bot.services.gcal import GCalService
+from bot.services.gcal import GCalRegistry, GCalService, event_sort_key, format_event_html
 from bot.services.weather import WeatherService
 
 logger = logging.getLogger(__name__)
@@ -33,10 +33,12 @@ class GCalDigestService:
         gcal: GCalService | None,
         weather: WeatherService,
         repo: Repository | None = None,
+        gcal_registry: GCalRegistry | None = None,
     ) -> None:
         self._bot = bot
         self._config = config
         self._gcal = gcal
+        self._gcal_registry = gcal_registry
         self._weather = weather
         self._repo = repo
         self._task: asyncio.Task | None = None
@@ -81,32 +83,73 @@ class GCalDigestService:
             await asyncio.sleep(60)
 
     async def _build_calendar_block(self, today: datetime) -> str:
-        """Return calendar events block, or empty string if gcal not configured."""
-        if self._gcal is None:
+        """Return merged calendar events block across all user calendars."""
+        sources: list[tuple[str, GCalService]] = []
+        if (
+            self._repo is not None
+            and self._gcal_registry is not None
+            and self._config.admin_id
+        ):
+            try:
+                user_cals = await self._repo.list_user_calendars(self._config.admin_id)
+                for cal in user_cals:
+                    sources.append((
+                        cal.get("name", ""),
+                        self._gcal_registry.get_service(cal["calendar_id"]),
+                    ))
+            except Exception:
+                logger.exception("Failed to load user calendars for digest")
+
+        if not sources and self._gcal is not None:
+            sources.append(("", self._gcal))
+
+        if not sources:
             return ""
 
         tomorrow = today + timedelta(days=1)
-        try:
-            events = await self._gcal.get_events(today, tomorrow)
-        except Exception:
-            logger.exception("Failed to fetch calendar events for digest")
+        results = await asyncio.gather(
+            *(svc.get_events(today, tomorrow) for _, svc in sources),
+            return_exceptions=True,
+        )
+
+        merged: list[dict] = []
+        failed: list[str] = []
+        for (name, _), res in zip(sources, results):
+            if isinstance(res, BaseException):
+                logger.error("Failed to fetch calendar events for digest (%s)", name, exc_info=res)
+                failed.append(name)
+            else:
+                for ev in res:
+                    merged.append({**ev, "_cal_name": name})
+
+        if len(failed) == len(sources):
             return "📅 Не удалось получить события календаря"
 
-        if not events:
-            return f"📅 <b>Сегодня {today.strftime('%d.%m.%Y')}:</b>\nСобытий нет"
+        header = f"📅 <b>Сегодня {today.strftime('%d.%m.%Y')}:</b>"
+        if not merged:
+            text = f"{header}\nСобытий нет"
+        else:
+            merged.sort(key=lambda e: event_sort_key(e, self._config.timezone))
+            show_cal = len(sources) > 1
+            lines = [header]
+            for ev in merged:
+                lines.append(
+                    format_event_html(
+                        ev,
+                        self._config.timezone,
+                        show_date=False,
+                        show_cal=show_cal,
+                        show_id=False,
+                    )
+                )
+            text = "\n".join(lines)
 
-        lines = [f"📅 <b>Сегодня {today.strftime('%d.%m.%Y')}:</b>"]
-        for ev in events:
-            start = ev.get("start", {})
-            dt_str = start.get("dateTime", start.get("date", ""))
-            try:
-                dt = datetime.fromisoformat(dt_str.replace("Z", "+00:00"))
-                time_str = dt.strftime("%H:%M")
-            except (ValueError, AttributeError):
-                time_str = dt_str
-            summary = ev.get("summary", "(без названия)")
-            lines.append(f"  {time_str} — {summary}")
-        return "\n".join(lines)
+        if failed:
+            warn_names = ", ".join(f"«{html.escape(n)}»" for n in failed if n)
+            if warn_names:
+                text += f"\n⚠️ Не удалось загрузить: {warn_names}"
+
+        return text
 
     async def _build_news_block(self, user_id: int) -> str:
         """Return top news headlines block, or empty string if no sources."""

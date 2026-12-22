@@ -138,7 +138,9 @@ async def main() -> None:
     # weather + daily digest (always runs, gcal is optional)
     weather_service = WeatherService(config.weather_lat, config.weather_lon, config.weather_city, config.timezone)
     dp["weather"] = weather_service
-    gcal_digest = GCalDigestService(bot, config, gcal_service, weather_service, repo=repo)
+    gcal_digest = GCalDigestService(
+        bot, config, gcal_service, weather_service, repo=repo, gcal_registry=gcal_registry,
+    )
     gcal_digest.start()
 
     reminder_service.start()
