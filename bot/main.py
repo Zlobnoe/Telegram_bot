@@ -119,8 +119,9 @@ async def main() -> None:
 
     logger.info("Bot starting, model=%s", config.default_model)
 
-    # Register commands for Telegram menu
-    await bot.set_my_commands([
+    # Register commands for Telegram menu (don't crash startup on transient network blip)
+    try:
+        await bot.set_my_commands([
         BotCommand(command="start", description="Начать диалог"),
         BotCommand(command="help", description="Список команд"),
         BotCommand(command="reset", description="Сбросить контекст"),
@@ -159,7 +160,9 @@ async def main() -> None:
         BotCommand(command="tasks", description="Задачи Vikunja"),
         BotCommand(command="task", description="Создать задачу в Vikunja"),
         BotCommand(command="vps", description="Мониторинг серверов"),
-    ])
+        ])
+    except Exception:
+        logger.warning("Failed to register bot commands on startup", exc_info=True)
 
     # weather + daily digest (always runs, gcal is optional)
     weather_service = WeatherService(config.weather_lat, config.weather_lon, config.weather_city, config.timezone)

@@ -8,13 +8,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from bot.database.repository import Repository
 from bot.handlers.tasks import VikunjaConfiguredFilter
+from bot.handlers.torrents import _PENDING_TORRENTS, _extract_magnet_name, _store_pending, cb_tr_pick_folder
 from bot.services.news import (
     _parse_telegram_channel_html,
     build_ai_news_digest,
     get_news_for_user,
     resolve_news_source,
 )
-from bot.services.transmission import TransmissionService
+from bot.services.transmission import TransmissionService, category_label_for_dir
 from bot.services.vikunja import VikunjaService
 
 
@@ -141,11 +142,39 @@ class TestNewsAndHomelab(unittest.IsolatedAsyncioTestCase):
         fake_client.post = AsyncMock(side_effect=[resp_409, resp_ok])
 
         with patch("bot.services.transmission.get_http_client", return_value=fake_client):
-            added = await tr.add_magnet("magnet:?xt=urn:btih:abcdef123456")
+            added = await tr.add_magnet("magnet:?xt=urn:btih:abcdef123456&dn=Ubuntu+ISO", download_dir="/downloads/film")
 
         self.assertEqual(added["id"], 7)
         self.assertEqual(added["name"], "Linux ISO")
         self.assertEqual(tr._session_id, "sess-123")
+        # Verify download-dir was passed in the RPC payload
+        last_payload = fake_client.post.call_args.kwargs["json"]
+        self.assertEqual(last_payload["arguments"]["download-dir"], "/downloads/film")
+
+        # Verify move_torrent calls torrent-set-location with move=True
+        tr._rpc = AsyncMock(return_value={})
+        await tr.move_torrent(7, "/downloads/series")
+        tr._rpc.assert_awaited_once_with(
+            "torrent-set-location",
+            {"ids": [7], "location": "/downloads/series", "move": True},
+        )
+        self.assertEqual(category_label_for_dir("/downloads/mult/series/"), "🧸 Мультсериалы")
+        self.assertEqual(_extract_magnet_name("magnet:?xt=urn:btih:abc&dn=Dune%202024"), "Dune 2024")
+
+        # Verify folder picker callback passes chosen download_dir
+        _PENDING_TORRENTS.clear()
+        tok = _store_pending("magnet", "magnet:?xt=urn:btih:abc&dn=Dune", "Dune")
+        tr.add_magnet = AsyncMock(return_value={"id": 8, "name": "Dune", "duplicate": False})
+        cb = MagicMock()
+        cb.from_user = SimpleNamespace(id=100)
+        cb.data = f"tr:pick:{tok}:anime_series"
+        cb.message = MagicMock()
+        cb.message.edit_text = AsyncMock()
+        cb.answer = AsyncMock()
+        cfg = SimpleNamespace(admin_id=100)
+        await cb_tr_pick_folder(cb, cfg, tr)
+        tr.add_magnet.assert_awaited_once_with("magnet:?xt=urn:btih:abc&dn=Dune", download_dir="/downloads/anime/series")
+        self.assertIn("/downloads/anime/series", cb.message.edit_text.call_args.args[0])
 
         # Poll 1 (initial seed): already-done #1 must NOT alert; #2 is downloading
         tr.list_torrents = AsyncMock(side_effect=[

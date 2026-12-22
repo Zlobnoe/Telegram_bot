@@ -24,6 +24,28 @@ STATUS_LABELS = {
     6: "⬆️ Раздаётся",
 }
 
+# Plex library folders inside Transmission (/downloads -> /mnt/media/trnt -> Plex /trnt)
+DOWNLOAD_CATEGORIES: dict[str, tuple[str, str]] = {
+    "film": ("🎬 Фильмы", "/downloads/film"),
+    "series": ("📺 Сериалы", "/downloads/series"),
+    "mult_film": ("🧸 Мультфильмы", "/downloads/mult/film"),
+    "mult_series": ("🧸 Мультсериалы", "/downloads/mult/series"),
+    "anime_film": ("⛩ Аниме фильмы", "/downloads/anime/film"),
+    "anime_series": ("⛩ Аниме сериалы", "/downloads/anime/series"),
+    "adult": ("🔞 Adult", "/downloads/adult"),
+    "other": ("📦 Прочее", "/downloads/"),
+}
+
+
+def category_label_for_dir(path: str | None) -> str:
+    if not path:
+        return ""
+    norm = path.rstrip("/") or "/"
+    for label, target in DOWNLOAD_CATEGORIES.values():
+        if (target.rstrip("/") or "/") == norm:
+            return label
+    return path
+
 
 def format_bytes(num: int | float) -> str:
     val = float(num or 0)
@@ -83,15 +105,23 @@ class TransmissionService:
             return data.get("arguments", {})
         raise RuntimeError("Transmission RPC failed after session-id retry")
 
-    async def add_magnet(self, magnet: str) -> dict[str, Any]:
-        args = await self._rpc("torrent-add", {"filename": magnet})
+    async def add_magnet(self, magnet: str, download_dir: str | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {"filename": magnet}
+        if download_dir:
+            payload["download-dir"] = download_dir
+        args = await self._rpc("torrent-add", payload)
         if "torrent-duplicate" in args:
             return {**args["torrent-duplicate"], "duplicate": True}
         return {**args.get("torrent-added", {}), "duplicate": False}
 
-    async def add_torrent_bytes(self, raw_bytes: bytes) -> dict[str, Any]:
+    async def add_torrent_bytes(
+        self, raw_bytes: bytes, download_dir: str | None = None,
+    ) -> dict[str, Any]:
         b64 = base64.b64encode(raw_bytes).decode("ascii")
-        args = await self._rpc("torrent-add", {"metainfo": b64})
+        payload: dict[str, Any] = {"metainfo": b64}
+        if download_dir:
+            payload["download-dir"] = download_dir
+        args = await self._rpc("torrent-add", payload)
         if "torrent-duplicate" in args:
             return {**args["torrent-duplicate"], "duplicate": True}
         return {**args.get("torrent-added", {}), "duplicate": False}
@@ -100,13 +130,19 @@ class TransmissionService:
         args = await self._rpc("torrent-get", {
             "fields": [
                 "id", "name", "status", "percentDone", "rateDownload", "rateUpload",
-                "eta", "totalSize", "leftUntilDone", "errorString", "isFinished",
+                "eta", "totalSize", "leftUntilDone", "errorString", "isFinished", "downloadDir",
             ]
         })
         torrents = args.get("torrents", [])
         # Show active downloads first, then newest IDs
         torrents.sort(key=lambda t: (t.get("percentDone", 0) >= 1.0, -(t.get("id", 0))))
         return torrents
+
+    async def move_torrent(self, torrent_id: int, download_dir: str) -> None:
+        await self._rpc(
+            "torrent-set-location",
+            {"ids": [torrent_id], "location": download_dir, "move": True},
+        )
 
     async def control_torrent(self, torrent_id: int, action: str) -> None:
         if action == "start":
@@ -173,10 +209,12 @@ class TransmissionService:
                 for t in finished:
                     name = html.escape(str(t.get("name") or f"#{t.get('id')}"))
                     size = format_bytes(t.get("totalSize", 0))
+                    folder = category_label_for_dir(t.get("downloadDir"))
+                    folder_line = f"\nПапка: {html.escape(folder)}" if folder else ""
                     await self._bot.send_message(
                         self._admin_id,
                         f"🎬 <b>Загрузка завершена!</b>\n"
-                        f"<code>{name}</code> ({size})\n"
+                        f"<code>{name}</code> ({size}){folder_line}\n"
                         f"Доступно на сервере / в Plex.",
                         parse_mode="HTML",
                     )
