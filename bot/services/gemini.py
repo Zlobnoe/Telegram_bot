@@ -2,17 +2,35 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 
-import httpx
 from google import genai
 from google.genai import types
 
 from bot.config import Config
 from bot.database.repository import Repository
+from bot.services.http import get_http_client
 
 logger = logging.getLogger(__name__)
 
 STREAM_EDIT_INTERVAL = 1.5
+
+_FACT_MARKER_RE = re.compile(
+    r"(?:^|[\s,.;:!?(\"-])("
+    r"я|мне|меня|мной|мой|моя|моё|мое|мои|моих|моего|моей|у\s+меня|"
+    r"живу|работаю|учусь|люблю|предпочитаю|нравится|зовут|женат|замужем|дети|реб[её]нок|кот|кошк\w*|собак\w*|аллерги\w*|"
+    r"i|i'm|i've|my|me|live\s+in|work\s+as|prefer|allergic"
+    r")(?:$|[\s,.;:!?)\"-])",
+    re.IGNORECASE,
+)
+
+
+def should_extract_facts(user_message: str) -> bool:
+    """Fast local heuristic to skip background fact extraction on messages without personal info."""
+    text = user_message.strip()
+    if len(text) < 10:
+        return False
+    return bool(_FACT_MARKER_RE.search(text))
 
 
 def _extract_text(response) -> str:
@@ -142,6 +160,8 @@ class GeminiService:
         return contents
 
     async def _extract_and_save_facts(self, user_id: int, user_message: str, assistant_response: str) -> None:
+        if not should_extract_facts(user_message):
+            return
         try:
             exchange = f"User said: {user_message}\nAssistant replied: {assistant_response[:500]}"
             async def _gen(client):
@@ -374,12 +394,12 @@ class GeminiService:
         text = caption or "What do you see in this image?"
         await self._repo.add_message(conv_id, "user", text, content_type="vision", image_url=image_url)
 
-        # download the image
-        async with httpx.AsyncClient() as http:
-            img_resp = await http.get(image_url)
-            img_resp.raise_for_status()
-            image_bytes = img_resp.content
-            content_type = img_resp.headers.get("content-type", "image/jpeg")
+        # download the image via shared HTTP client
+        http = get_http_client()
+        img_resp = await http.get(image_url, timeout=15)
+        img_resp.raise_for_status()
+        image_bytes = img_resp.content
+        content_type = img_resp.headers.get("content-type", "image/jpeg")
 
         # Telegram often returns application/octet-stream — detect from URL
         if "octet-stream" in content_type:
@@ -422,12 +442,13 @@ class GeminiService:
     # ── image generation ─────────────────────────────────────────
 
     async def generate_image(self, user_id: int, prompt: str) -> bytes:
-        """Generate image using Gemini imagen model. Returns PNG bytes."""
-        logger.info("Gemini image generation: prompt=%s", prompt[:80])
+        """Generate image using Gemini image model. Returns PNG bytes."""
+        model = self._config.gemini_image_model
+        logger.info("Gemini image generation: model=%s, prompt=%s", model, prompt[:80])
 
         async def _gen(client):
             return await client.aio.models.generate_content(
-                model="gemini-2.0-flash-exp",
+                model=model,
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     response_modalities=["IMAGE", "TEXT"],
@@ -438,7 +459,7 @@ class GeminiService:
         # find inline image data in response
         for part in response.candidates[0].content.parts:
             if part.inline_data and part.inline_data.data:
-                await self._repo.log_api_usage(user_id, "image", "gemini-2.0-flash-exp")
+                await self._repo.log_api_usage(user_id, "image", model)
                 return part.inline_data.data
 
         raise RuntimeError("Gemini did not return image data")

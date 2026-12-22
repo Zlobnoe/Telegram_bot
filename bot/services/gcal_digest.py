@@ -198,17 +198,19 @@ class GCalDigestService:
         if budget <= 0:
             return ""
 
-        # Previous week (with year rollover)
+        # Previous week (with year rollover, supporting 53-week years)
         if current_week > 1:
             prev_week, prev_year = current_week - 1, current_year
         else:
-            prev_week, prev_year = 52, current_year - 1
+            prev_year = current_year - 1
+            prev_week = await self._repo.get_max_expense_week(user_id, prev_year) or 52
 
         # Week before that for delta
         if prev_week > 1:
             pprev_week, pprev_year = prev_week - 1, prev_year
         else:
-            pprev_week, pprev_year = 52, prev_year - 1
+            pprev_year = prev_year - 1
+            pprev_week = await self._repo.get_max_expense_week(user_id, pprev_year) or 52
 
         try:
             prev_records = await self._repo.get_week_expenses(user_id, prev_week, prev_year)

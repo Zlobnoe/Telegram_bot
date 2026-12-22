@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 class AuthMiddleware(BaseMiddleware):
     def __init__(self, config: Config) -> None:
         self._admin_id = config.admin_id
+        self._allowed_users = set(config.allowed_users)
 
     async def __call__(
         self,
@@ -28,8 +29,8 @@ class AuthMiddleware(BaseMiddleware):
         user_id = event.from_user.id
         repo: Repository = data["repo"]
 
-        # admin always has access
-        if self._admin_id and user_id == self._admin_id:
+        # admin or explicitly allowed users always have access
+        if (self._admin_id and user_id == self._admin_id) or user_id in self._allowed_users:
             return await handler(event, data)
 
         # check if user is approved

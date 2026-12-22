@@ -17,6 +17,7 @@ from bot.services.skills import SkillsService
 from bot.services.reminder import ReminderService
 from bot.services.gcal import create_gcal_service, create_gcal_registry
 from bot.services.gcal_digest import GCalDigestService
+from bot.services.http import close_http_client
 from bot.services.weather import WeatherService
 from bot.services.vps_monitor import VpsMonitorService
 from bot.middleware.auth import AuthMiddleware
@@ -37,7 +38,7 @@ async def main() -> None:
     db_dir = os.path.dirname(config.db_path)
     if db_dir:
         os.makedirs(db_dir, exist_ok=True)
-    repo = Repository(config.db_path)
+    repo = Repository(config.db_path, timezone=config.timezone)
     await repo.connect()
 
     # services
@@ -122,6 +123,7 @@ async def main() -> None:
         BotCommand(command="year", description="Статистика за год"),
         BotCommand(command="budget", description="Недельный бюджет"),
         BotCommand(command="newweek", description="Новая финансовая неделя"),
+        BotCommand(command="setweek", description="Установить номер финансовой недели"),
         BotCommand(command="fexport", description="Экспорт расходов CSV"),
         BotCommand(command="stats_finance", description="Финансовый дашборд"),
         BotCommand(command="stats", description="Статистика использования"),
@@ -159,6 +161,7 @@ async def main() -> None:
         await gcal_digest.stop()
         await reminder_service.stop()
         await vps_monitor.stop()
+        await close_http_client()
         await repo.close()
         await bot.session.close()
 

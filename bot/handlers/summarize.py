@@ -10,7 +10,7 @@ from aiogram.types import Message
 from bot.database.repository import Repository
 from bot.services.llm import LLMService
 from bot.services.search import fetch_page_text
-from bot.handlers.chat import _send_response
+from bot.handlers.chat import _send_response, make_stream_editor
 from bot.utils import safe_edit
 
 logger = logging.getLogger(__name__)
@@ -70,12 +70,7 @@ async def _summarize_url(message: Message, url: str, llm: LLMService, user_id: i
             return
 
         await typing.edit_text("📝 Создаю краткое изложение…")
-
-        async def on_chunk(text: str):
-            try:
-                await typing.edit_text(text[:4096])
-            except Exception:
-                pass
+        on_chunk = make_stream_editor(typing)
 
         prompt = f"Пользователь отправил ссылку: {url}\nСделай подробное краткое изложение."
         context = (

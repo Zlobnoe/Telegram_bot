@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import html
 import json
 import logging
+import secrets
 from io import BytesIO
 
 from aiogram import Router, F
@@ -20,6 +22,18 @@ logger = logging.getLogger(__name__)
 router = Router()
 
 DANGEROUS_KEYWORDS = ("rm ", "kill ", "reboot", "shutdown", "drop ", "mkfs", "dd ")
+_PENDING_EXEC: dict[str, tuple[str, str]] = {}
+_MAX_PENDING_EXEC = 100
+
+
+def _store_pending_exec(alias: str, cmd: str) -> str:
+    """Store a pending dangerous command under a short token (Telegram callback_data <= 64 bytes)."""
+    while len(_PENDING_EXEC) >= _MAX_PENDING_EXEC:
+        oldest = next(iter(_PENDING_EXEC))
+        _PENDING_EXEC.pop(oldest, None)
+    token = secrets.token_hex(4)
+    _PENDING_EXEC[token] = (alias, cmd)
+    return token
 
 
 def _is_admin(user_id: int, config: Config) -> bool:
@@ -63,7 +77,9 @@ def _containers_text(containers_json: str | None) -> str:
         status = c.get("status", "").lower()
         is_up = "up" in status or "running" in status
         icon = "✅" if is_up else "❌"
-        lines.append(f"  {icon} <code>{c['name']}</code>  {c.get('status','')}")
+        lines.append(
+            f"  {icon} <code>{html.escape(c['name'])}</code>  {html.escape(c.get('status', ''))}"
+        )
     return "\n".join(lines)
 
 
@@ -73,9 +89,10 @@ async def _render_summary(servers: list[dict], repo: Repository, config: Config)
 
     lines = ["<b>🖥 Мониторинг серверов</b>\n"]
     for s in servers:
+        safe_alias = html.escape(s["alias"])
         m = await repo.get_vps_latest_metric(s["id"])
         if m is None:
-            lines.append(f"🔴 <b>{s['alias']}</b>  (нет данных)\n")
+            lines.append(f"🔴 <b>{safe_alias}</b>  (нет данных)\n")
             continue
 
         icon = _status_icon(m.get("cpu_pct"), m.get("mem_pct"), m.get("disk_pct"), config)
@@ -85,7 +102,7 @@ async def _render_summary(servers: list[dict], repo: Repository, config: Config)
         uptime = _uptime_str(m.get("uptime_sec"))
 
         lines.append(
-            f"{icon} <b>{s['alias']}</b>  CPU {cpu} | RAM {mem} | Disk {disk} | up {uptime}"
+            f"{icon} <b>{safe_alias}</b>  CPU {cpu} | RAM {mem} | Disk {disk} | up {uptime}"
         )
         containers = _containers_text(m.get("containers_json"))
         if containers:
@@ -96,19 +113,21 @@ async def _render_summary(servers: list[dict], repo: Repository, config: Config)
 
 
 async def _render_detail(server: dict, repo: Repository, config: Config) -> str:
+    safe_alias = html.escape(server["alias"])
     m = await repo.get_vps_latest_metric(server["id"])
     if m is None:
-        return f"<b>{server['alias']}</b> — нет данных. Ждите первого опроса."
+        return f"<b>{safe_alias}</b> — нет данных. Ждите первого опроса."
 
     icon = _status_icon(m.get("cpu_pct"), m.get("mem_pct"), m.get("disk_pct"), config)
+    cpu_val = f"{m['cpu_pct']:.1f}%" if m.get("cpu_pct") is not None else "?"
     lines = [
-        f"{icon} <b>{server['alias']}</b>  ({server['host']}:{server['port']})",
+        f"{icon} <b>{safe_alias}</b>  ({html.escape(server['host'])}:{server['port']})",
         "",
-        f"CPU:   <b>{m.get('cpu_pct', '?'):.1f}%</b>  (load {m.get('load_1','?')} / {m.get('load_5','?')} / {m.get('load_15','?')})",
+        f"CPU:   <b>{cpu_val}</b>  (load {m.get('load_1','?')} / {m.get('load_5','?')} / {m.get('load_15','?')})",
         f"RAM:   <b>{m.get('mem_pct', 0):.1f}%</b>  ({m.get('mem_used_mb',0):,} / {m.get('mem_total_mb',0):,} MB)",
         f"Disk:  <b>{m.get('disk_pct', 0):.1f}%</b>  ({m.get('disk_used_gb',0):.2f} / {m.get('disk_total_gb',0):.2f} GB)",
         f"Uptime: {_uptime_str(m.get('uptime_sec'))}",
-        f"Recorded: {m.get('recorded_at','')}",
+        f"Recorded: {html.escape(str(m.get('recorded_at', '')))}",
     ]
     containers = _containers_text(m.get("containers_json"))
     if containers:
@@ -155,7 +174,7 @@ async def cmd_vps(message: Message, repo: Repository, config: Config) -> None:
     alias = parts[1]
     server = await repo.get_vps_server_by_alias(alias)
     if not server:
-        await message.answer(f"Сервер <code>{alias}</code> не найден.", parse_mode="HTML")
+        await message.answer(f"Сервер <code>{html.escape(alias)}</code> не найден.", parse_mode="HTML")
         return
 
     text = await _render_detail(server, repo, config)
@@ -169,6 +188,7 @@ async def cmd_vps(message: Message, repo: Repository, config: Config) -> None:
             cpu_threshold=config.vps_cpu_threshold,
             mem_threshold=config.vps_mem_threshold,
             disk_threshold=config.vps_disk_threshold,
+            tz_name=config.timezone,
         )
         photo = BufferedInputFile(buf.read(), filename=f"vps_{alias}.png")
         await message.answer_photo(photo)
@@ -196,11 +216,11 @@ async def _cmd_vps_add(message: Message, parts: list[str], repo: Repository) -> 
     try:
         await repo.add_vps_server(alias, host, port, user)
         await message.answer(
-            f"✅ Сервер <b>{alias}</b> добавлен: {user}@{host}:{port}",
+            f"✅ Сервер <b>{html.escape(alias)}</b> добавлен: {html.escape(user)}@{html.escape(host)}:{port}",
             parse_mode="HTML",
         )
     except Exception as e:
-        await message.answer(f"Ошибка: <code>{e}</code>", parse_mode="HTML")
+        await message.answer(f"Ошибка: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
 
 
 async def _cmd_vps_remove(message: Message, parts: list[str], repo: Repository) -> None:
@@ -213,9 +233,9 @@ async def _cmd_vps_remove(message: Message, parts: list[str], repo: Repository) 
     alias = parts[2]
     deleted = await repo.delete_vps_server(alias)
     if deleted:
-        await message.answer(f"🗑 Сервер <b>{alias}</b> удалён.", parse_mode="HTML")
+        await message.answer(f"🗑 Сервер <b>{html.escape(alias)}</b> удалён.", parse_mode="HTML")
     else:
-        await message.answer(f"Сервер <code>{alias}</code> не найден.", parse_mode="HTML")
+        await message.answer(f"Сервер <code>{html.escape(alias)}</code> не найден.", parse_mode="HTML")
 
 
 async def _cmd_vps_exec(message: Message, parts: list[str], repo: Repository, config: Config) -> None:
@@ -234,23 +254,25 @@ async def _cmd_vps_exec(message: Message, parts: list[str], repo: Repository, co
 
     server = await repo.get_vps_server_by_alias(alias)
     if not server:
-        await message.answer(f"Сервер <code>{alias}</code> не найден.", parse_mode="HTML")
+        await message.answer(f"Сервер <code>{html.escape(alias)}</code> не найден.", parse_mode="HTML")
         return
 
-    # Confirm dangerous commands via inline button
+    # Confirm dangerous commands via inline button (short token to stay under 64-byte Telegram limit)
     if any(kw in cmd.lower() for kw in DANGEROUS_KEYWORDS):
+        token = _store_pending_exec(alias, cmd)
         kb = InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(
                 text="✅ Выполнить",
-                callback_data=f"vpsexec:{alias}:{cmd}",
+                callback_data=f"vpsexec:{token}",
             ),
             InlineKeyboardButton(
                 text="❌ Отмена",
-                callback_data="vpsexec:cancel",
+                callback_data=f"vpsexec:cancel:{token}",
             ),
         ]])
         await message.answer(
-            f"⚠️ Опасная команда на <b>{alias}</b>:\n<code>{cmd}</code>\n\nПодтвердить?",
+            f"⚠️ Опасная команда на <b>{html.escape(alias)}</b>:\n"
+            f"<code>{html.escape(cmd)}</code>\n\nПодтвердить?",
             parse_mode="HTML",
             reply_markup=kb,
         )
@@ -272,12 +294,13 @@ async def _run_exec(message: Message, server: dict, cmd: str, config: Config) ->
         ) as conn:
             result = await conn.run(cmd, timeout=60)
             output = (result.stdout or "") + (result.stderr or "")
-            output = output.strip()[:4000] or "(нет вывода)"
+            output = output.strip()[:3800] or "(нет вывода)"
     except Exception as e:
         output = f"Ошибка SSH: {e}"
 
     await message.answer(
-        f"<b>{server['alias']}</b> $ <code>{cmd}</code>\n\n<pre>{output}</pre>",
+        f"<b>{html.escape(server['alias'])}</b> $ <code>{html.escape(cmd)}</code>\n\n"
+        f"<pre>{html.escape(output)}</pre>",
         parse_mode="HTML",
     )
 
@@ -291,19 +314,27 @@ async def cb_vpsexec(callback: CallbackQuery, repo: Repository, config: Config) 
         return
 
     data = callback.data[len("vpsexec:"):]
-    if data == "cancel":
+    if data == "cancel" or data.startswith("cancel:"):
+        _, _, tok = data.partition(":")
+        if tok:
+            _PENDING_EXEC.pop(tok, None)
         await callback.message.edit_text("❌ Отменено.")
         await callback.answer()
         return
 
-    # format: <alias>:<cmd>
-    alias, _, cmd = data.partition(":")
-    server = await repo.get_vps_server_by_alias(alias)
-    if not server:
-        await callback.message.edit_text(f"Сервер {alias} не найден.")
+    pending = _PENDING_EXEC.pop(data, None)
+    if pending is None:
+        await callback.message.edit_text("⏳ Запрос устарел, повторите команду.")
         await callback.answer()
         return
 
-    await callback.message.edit_text(f"⏳ Выполняю на <b>{alias}</b>…", parse_mode="HTML")
+    alias, cmd = pending
+    server = await repo.get_vps_server_by_alias(alias)
+    if not server:
+        await callback.message.edit_text(f"Сервер {html.escape(alias)} не найден.", parse_mode="HTML")
+        await callback.answer()
+        return
+
+    await callback.message.edit_text(f"⏳ Выполняю на <b>{html.escape(alias)}</b>…", parse_mode="HTML")
     await callback.answer()
     await _run_exec(callback.message, server, cmd, config)

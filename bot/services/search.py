@@ -6,8 +6,9 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urljoin, urlparse
 
-import httpx
 from bs4 import BeautifulSoup
+
+from bot.services.http import get_http_client
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +68,7 @@ def _search_sync(query: str, max_results: int = 5) -> list[dict]:
 
 async def web_search(query: str, max_results: int = 5) -> list[dict]:
     """Search the web using DuckDuckGo."""
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
     try:
         results = await loop.run_in_executor(_executor, _search_sync, query, max_results)
         logger.info("Web search: query=%r, results=%d", query, len(results))
@@ -81,21 +82,21 @@ async def fetch_page_text(url: str, max_chars: int = 3000) -> str:
     """Fetch a page and extract readable text."""
     try:
         # Follow redirects manually so every hop is re-validated against SSRF.
-        async with httpx.AsyncClient(headers=HEADERS, timeout=10, follow_redirects=False) as client:
-            current = url
-            for _ in range(MAX_REDIRECTS + 1):
-                if not is_safe_url(current):
-                    logger.warning("Blocked fetch to non-public URL: %s", current)
-                    return ""
-                resp = await client.get(current)
-                if resp.is_redirect and "location" in resp.headers:
-                    current = urljoin(current, resp.headers["location"])
-                    continue
-                resp.raise_for_status()
-                break
-            else:
-                logger.warning("Too many redirects fetching %s", url)
+        client = get_http_client()
+        current = url
+        for _ in range(MAX_REDIRECTS + 1):
+            if not is_safe_url(current):
+                logger.warning("Blocked fetch to non-public URL: %s", current)
                 return ""
+            resp = await client.get(current, headers=HEADERS, timeout=10, follow_redirects=False)
+            if resp.is_redirect and "location" in resp.headers:
+                current = urljoin(current, resp.headers["location"])
+                continue
+            resp.raise_for_status()
+            break
+        else:
+            logger.warning("Too many redirects fetching %s", url)
+            return ""
 
         soup = BeautifulSoup(resp.text, "html.parser")
 

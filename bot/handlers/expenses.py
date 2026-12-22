@@ -10,11 +10,17 @@ from aiogram import F, Router
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import BufferedInputFile, Message
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 from bot.config import Config
 from bot.database.repository import Repository
-from bot.services.charts import create_week_chart, create_year_chart
+from bot.services.charts import _to_local_dt, create_week_chart, create_year_chart
 from bot.utils import safe_reply
 
 logger = logging.getLogger(__name__)
@@ -120,7 +126,7 @@ async def handle_expense_input(message: Message, repo: Repository, state: FSMCon
 # ── /week [N] ────────────────────────────────────────────
 
 @router.message(Command("week"))
-async def cmd_week(message: Message, repo: Repository) -> None:
+async def cmd_week(message: Message, repo: Repository, config: Config) -> None:
     user_id = message.from_user.id
     settings = await _ensure_settings(repo, user_id)
 
@@ -166,7 +172,7 @@ async def cmd_week(message: Message, repo: Repository) -> None:
     await safe_reply(message, "\n".join(lines))
 
     # send chart
-    chart = create_week_chart(records, week, budget)
+    chart = create_week_chart(records, week, budget, tz_name=config.timezone)
     photo = BufferedInputFile(chart.read(), filename=f"week_{week}.png")
     await message.answer_photo(photo)
 
@@ -174,7 +180,7 @@ async def cmd_week(message: Message, repo: Repository) -> None:
 # ── /year [YYYY] ─────────────────────────────────────────
 
 @router.message(Command("year"))
-async def cmd_year(message: Message, repo: Repository) -> None:
+async def cmd_year(message: Message, repo: Repository, config: Config) -> None:
     user_id = message.from_user.id
     settings = await _ensure_settings(repo, user_id)
 
@@ -203,12 +209,10 @@ async def cmd_year(message: Message, repo: Repository) -> None:
 
     avg_week = total / len(weekly) if weekly else 0
 
-    # group by month
+    # group by month (in user's local timezone)
     monthly: dict[int, float] = {}
     for r in records:
-        dt = r["created_at"]
-        if isinstance(dt, str):
-            dt = datetime.fromisoformat(dt)
+        dt = _to_local_dt(r["created_at"], config.timezone)
         monthly[dt.month] = monthly.get(dt.month, 0) + r["amount"]
 
     avg_month = total / len(monthly) if monthly else 0
@@ -223,7 +227,7 @@ async def cmd_year(message: Message, repo: Repository) -> None:
 
     await safe_reply(message, "\n".join(lines))
 
-    chart = create_year_chart(records, year, budget)
+    chart = create_year_chart(records, year, budget, tz_name=config.timezone)
     photo = BufferedInputFile(chart.read(), filename=f"year_{year}.png")
     await message.answer_photo(photo)
 
@@ -256,10 +260,13 @@ async def cmd_budget(message: Message, repo: Repository) -> None:
             await message.answer("Укажите корректную сумму: /budget 25000")
             return
         old_budget = settings["weekly_budget"]
-        if old_budget > 0:
-            await repo.add_budget_history(
-                user_id, old_budget, settings["current_week"], settings["current_year"]
-            )
+        existing_history = await repo.get_budget_history(user_id)
+        if old_budget > 0 and not existing_history:
+            # Preserve prior budget for weeks before this change
+            await repo.add_budget_history(user_id, old_budget, 1, settings["current_year"])
+        await repo.add_budget_history(
+            user_id, amount, settings["current_week"], settings["current_year"]
+        )
         await repo.upsert_finance_settings(
             user_id, amount, settings["current_week"], settings["current_year"]
         )
@@ -326,12 +333,9 @@ async def cmd_exp_latest(message: Message, repo: Repository, config: Config) -> 
     await safe_reply(message, "\n".join(lines))
 
 
-# ── /newweek ─────────────────────────────────────────────
+# ── /newweek & /setweek ──────────────────────────────────
 
-@router.message(Command("newweek"))
-async def cmd_newweek(message: Message, repo: Repository) -> None:
-    user_id = message.from_user.id
-    settings = await _ensure_settings(repo, user_id)
+async def _advance_week(user_id: int, settings: dict, repo: Repository) -> str:
     week = settings["current_week"] + 1
     year = settings["current_year"]
 
@@ -343,13 +347,87 @@ async def cmd_newweek(message: Message, repo: Repository) -> None:
         text = f"Начата неделя {week} ({year} г.)"
 
     await repo.upsert_finance_settings(user_id, settings["weekly_budget"], week, year)
+    return text
+
+
+@router.message(Command("newweek"))
+async def cmd_newweek(message: Message, repo: Repository) -> None:
+    user_id = message.from_user.id
+    settings = await _ensure_settings(repo, user_id)
+    parts = (message.text or "").split()
+    force = len(parts) >= 2 and parts[1].lower() == "force"
+
+    if not force:
+        records = await repo.get_week_expenses(
+            user_id, settings["current_week"], settings["current_year"]
+        )
+        if not records:
+            kb = InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="✅ Переключить", callback_data="newweek:force"),
+                InlineKeyboardButton(text="❌ Отмена", callback_data="newweek:cancel"),
+            ]])
+            await message.answer(
+                f"⚠️ В текущей неделе {settings['current_week']} ({settings['current_year']} г.) пока 0 записей.\n"
+                "Точно переключить на следующую неделю, оставив эту пустой?",
+                reply_markup=kb,
+            )
+            return
+
+    text = await _advance_week(user_id, settings, repo)
     await message.answer(text)
+
+
+@router.callback_query(F.data == "newweek:force")
+async def cb_newweek_force(callback: CallbackQuery, repo: Repository) -> None:
+    user_id = callback.from_user.id
+    settings = await _ensure_settings(repo, user_id)
+    text = await _advance_week(user_id, settings, repo)
+    await callback.message.edit_text(text)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "newweek:cancel")
+async def cb_newweek_cancel(callback: CallbackQuery) -> None:
+    await callback.message.edit_text("Отменено. Текущая неделя не изменена.")
+    await callback.answer()
+
+
+@router.message(Command("setweek"))
+async def cmd_setweek(message: Message, repo: Repository) -> None:
+    user_id = message.from_user.id
+    settings = await _ensure_settings(repo, user_id)
+    parts = (message.text or "").split()
+    if len(parts) < 2:
+        await message.answer(
+            "Использование: /setweek <неделя> [год]\n"
+            f"Сейчас: неделя {settings['current_week']}, {settings['current_year']} г."
+        )
+        return
+
+    try:
+        week = int(parts[1])
+        year = int(parts[2]) if len(parts) >= 3 else settings["current_year"]
+    except ValueError:
+        await message.answer("Использование: /setweek <неделя> [год]")
+        return
+
+    if not (1 <= week <= 53) or not (2020 <= year <= 2100):
+        await message.answer("Неделя должна быть от 1 до 53, год — от 2020 до 2100.")
+        return
+
+    await repo.upsert_finance_settings(user_id, settings["weekly_budget"], week, year)
+    records = await repo.get_week_expenses(user_id, week, year)
+    total = sum(r["amount"] for r in records)
+    await message.answer(
+        f"✅ Установлена неделя {week} ({year} г.).\n"
+        f"Записей в ней: {len(records)}, итого: {_fmt(total)} руб."
+    )
 
 
 # ── /stats_finance ───────────────────────────────────────
 
 @router.message(Command("stats_finance"))
-async def cmd_stats_finance(message: Message, repo: Repository) -> None:
+async def cmd_stats_finance(message: Message, repo: Repository, config: Config) -> None:
     user_id = message.from_user.id
     settings = await _ensure_settings(repo, user_id)
     current_week = settings["current_week"]
@@ -360,11 +438,12 @@ async def cmd_stats_finance(message: Message, repo: Repository) -> None:
     current = await repo.get_week_expenses(user_id, current_week, current_year)
     current_total = sum(r["amount"] for r in current)
 
-    # Previous week (with year rollover)
+    # Previous week (with year rollover, supporting 53-week years)
     if current_week > 1:
         prev_week, prev_year = current_week - 1, current_year
     else:
-        prev_week, prev_year = 52, current_year - 1
+        prev_year = current_year - 1
+        prev_week = await repo.get_max_expense_week(user_id, prev_year) or 52
     prev = await repo.get_week_expenses(user_id, prev_week, prev_year)
     prev_total = sum(r["amount"] for r in prev)
 
@@ -411,7 +490,7 @@ async def cmd_stats_finance(message: Message, repo: Repository) -> None:
     await safe_reply(message, "\n".join(lines))
 
     if year_records:
-        chart = create_year_chart(year_records, current_year, budget)
+        chart = create_year_chart(year_records, current_year, budget, tz_name=config.timezone)
         photo = BufferedInputFile(chart.read(), filename=f"year_{current_year}.png")
         await message.answer_photo(photo)
 

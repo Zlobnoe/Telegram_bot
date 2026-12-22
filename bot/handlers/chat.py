@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from aiogram import Router, F
+from aiogram.exceptions import TelegramRetryAfter
 from aiogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton
 
 from bot.config import Config
@@ -42,6 +44,26 @@ def _split_text(text: str, limit: int = 4096) -> list[str]:
     return chunks
 
 
+def make_stream_editor(typing: Message):
+    """Return an on_chunk callback that respects Telegram FloodWait (RetryAfter)."""
+    blocked_until = 0.0
+
+    async def on_chunk(text: str) -> None:
+        nonlocal blocked_until
+        now = asyncio.get_running_loop().time()
+        if now < blocked_until:
+            return
+        try:
+            await typing.edit_text(text[:4096])
+        except TelegramRetryAfter as e:
+            blocked_until = now + float(e.retry_after) + 0.5
+            logger.warning("Telegram FloodWait during stream: pausing edits for %.1fs", e.retry_after)
+        except Exception:
+            pass
+
+    return on_chunk
+
+
 async def _send_response(typing: Message, message: Message, response: str) -> None:
     """Send response with formatting, splitting into chunks if needed."""
     if len(response) <= 4096:
@@ -65,12 +87,7 @@ async def handle_text(message: Message, llm: LLMService, repo: Repository, confi
         return
 
     typing = await message.answer("⏳")
-
-    async def on_chunk(text: str):
-        try:
-            await typing.edit_text(text[:4096])
-        except Exception:
-            pass
+    on_chunk = make_stream_editor(typing)
 
     try:
         # check if a skill matches by keywords

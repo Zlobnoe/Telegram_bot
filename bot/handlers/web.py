@@ -9,7 +9,7 @@ from aiogram.types import Message
 from bot.config import Config
 from bot.database.repository import Repository
 from bot.services.llm import LLMService
-from bot.handlers.chat import RETRY_KB, _send_response
+from bot.handlers.chat import RETRY_KB, _send_response, make_stream_editor
 
 logger = logging.getLogger(__name__)
 router = Router()
@@ -35,12 +35,7 @@ async def cmd_search(message: Message, llm: LLMService, repo: Repository, config
     typing = await message.answer("🔍 Searching…")
 
     try:
-        async def on_chunk(text: str):
-            try:
-                await typing.edit_text(text[:4096])
-            except Exception:
-                pass
-
+        on_chunk = make_stream_editor(typing)
         response = await llm.chat_web_search(user.id, query, on_chunk)
     except Exception:
         logger.exception("Search+LLM error")

@@ -1,18 +1,24 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
 import aiosqlite
 
 from bot.database.models import SCHEMA
 
 
 class Repository:
-    def __init__(self, db_path: str) -> None:
+    def __init__(self, db_path: str, timezone: str = "UTC") -> None:
         self._db_path = db_path
+        self._timezone = timezone
         self._db: aiosqlite.Connection | None = None
 
     async def connect(self) -> None:
         self._db = await aiosqlite.connect(self._db_path)
         self._db.row_factory = aiosqlite.Row
+        await self._db.execute("PRAGMA journal_mode=WAL")
+        await self._db.execute("PRAGMA busy_timeout=5000")
         await self._db.executescript(SCHEMA)
         # migrations for existing databases
         cursor = await self._db.execute("PRAGMA table_info(users)")
@@ -273,7 +279,7 @@ class Repository:
         cursor = await self._db.execute(
             """SELECT role, content, content_type, image_url FROM messages
                WHERE conversation_id = ?
-               ORDER BY created_at DESC LIMIT ?""",
+               ORDER BY created_at DESC, id DESC LIMIT ?""",
             (conversation_id, limit),
         )
         rows = await cursor.fetchall()
@@ -283,7 +289,7 @@ class Repository:
         cursor = await self._db.execute(
             """SELECT id, content FROM messages
                WHERE conversation_id = ? AND role = 'assistant'
-               ORDER BY created_at DESC LIMIT 1""",
+               ORDER BY created_at DESC, id DESC LIMIT 1""",
             (conversation_id,),
         )
         row = await cursor.fetchone()
@@ -292,7 +298,7 @@ class Repository:
     async def delete_last_user_message(self, conversation_id: int) -> None:
         """Delete the most recent user message (used for Gemini→OpenAI fallback cleanup)."""
         cursor = await self._db.execute(
-            "SELECT id FROM messages WHERE conversation_id = ? AND role = 'user' ORDER BY created_at DESC LIMIT 1",
+            "SELECT id FROM messages WHERE conversation_id = ? AND role = 'user' ORDER BY created_at DESC, id DESC LIMIT 1",
             (conversation_id,),
         )
         row = await cursor.fetchone()
@@ -303,7 +309,7 @@ class Repository:
     async def delete_last_exchange(self, conversation_id: int) -> bool:
         """Delete the last user+assistant message pair for retry."""
         cursor = await self._db.execute(
-            "SELECT id, role FROM messages WHERE conversation_id = ? ORDER BY created_at DESC LIMIT 2",
+            "SELECT id, role FROM messages WHERE conversation_id = ? ORDER BY created_at DESC, id DESC LIMIT 2",
             (conversation_id,),
         )
         rows = await cursor.fetchall()
@@ -375,38 +381,54 @@ class Repository:
         )
         return [dict(r) for r in await cursor.fetchall()]
 
+    def _local_period_starts_utc(self) -> tuple[str, str]:
+        """Return (day_start_utc, month_start_utc) formatted like SQLite CURRENT_TIMESTAMP."""
+        tz = ZoneInfo(self._timezone)
+        now_local = datetime.now(tz)
+        day_start = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+        month_start = day_start.replace(day=1)
+        fmt = "%Y-%m-%d %H:%M:%S"
+        return (
+            day_start.astimezone(timezone.utc).strftime(fmt),
+            month_start.astimezone(timezone.utc).strftime(fmt),
+        )
+
     async def get_daily_usage_summary(self, user_id: int) -> list[dict]:
+        day_start, _ = self._local_period_starts_utc()
         cursor = await self._db.execute(
             """SELECT type, COUNT(*) AS count, COALESCE(SUM(tokens_used), 0) AS total_tokens
-               FROM api_usage WHERE user_id = ? AND created_at >= date('now') GROUP BY type""",
-            (user_id,),
+               FROM api_usage WHERE user_id = ? AND created_at >= ? GROUP BY type""",
+            (user_id, day_start),
         )
         return [dict(r) for r in await cursor.fetchall()]
 
     async def get_monthly_usage_summary(self, user_id: int) -> list[dict]:
+        _, month_start = self._local_period_starts_utc()
         cursor = await self._db.execute(
             """SELECT type, COUNT(*) AS count, COALESCE(SUM(tokens_used), 0) AS total_tokens
-               FROM api_usage WHERE user_id = ? AND created_at >= date('now', 'start of month') GROUP BY type""",
-            (user_id,),
+               FROM api_usage WHERE user_id = ? AND created_at >= ? GROUP BY type""",
+            (user_id, month_start),
         )
         return [dict(r) for r in await cursor.fetchall()]
 
     async def get_daily_tokens(self, user_id: int) -> int:
+        day_start, _ = self._local_period_starts_utc()
         cursor = await self._db.execute(
             """SELECT COALESCE(SUM(tokens_used), 0) AS total
                FROM api_usage
-               WHERE user_id = ? AND created_at >= date('now')""",
-            (user_id,),
+               WHERE user_id = ? AND created_at >= ?""",
+            (user_id, day_start),
         )
         row = await cursor.fetchone()
         return row["total"]
 
     async def get_monthly_tokens(self, user_id: int) -> int:
+        _, month_start = self._local_period_starts_utc()
         cursor = await self._db.execute(
             """SELECT COALESCE(SUM(tokens_used), 0) AS total
                FROM api_usage
-               WHERE user_id = ? AND created_at >= date('now', 'start of month')""",
-            (user_id,),
+               WHERE user_id = ? AND created_at >= ?""",
+            (user_id, month_start),
         )
         row = await cursor.fetchone()
         return row["total"]
@@ -521,6 +543,14 @@ class Repository:
         await self._db.commit()
         return cursor.rowcount > 0
 
+    async def get_max_expense_week(self, user_id: int, year: int) -> int | None:
+        cursor = await self._db.execute(
+            "SELECT MAX(custom_week) AS max_week FROM expenses WHERE user_id = ? AND year = ?",
+            (user_id, year),
+        )
+        row = await cursor.fetchone()
+        return row["max_week"] if row and row["max_week"] is not None else None
+
     # ── finance settings ──────────────────────────────────
 
     async def get_finance_settings(self, user_id: int) -> dict | None:
@@ -565,7 +595,7 @@ class Repository:
         cursor = await self._db.execute(
             """SELECT amount FROM budget_history
                WHERE user_id = ? AND (year_from < ? OR (year_from = ? AND week_from <= ?))
-               ORDER BY year_from DESC, week_from DESC LIMIT 1""",
+               ORDER BY year_from DESC, week_from DESC, id DESC LIMIT 1""",
             (user_id, year, year, week),
         )
         row = await cursor.fetchone()
@@ -761,8 +791,21 @@ class Repository:
     async def get_vps_latest_metric(self, server_id: int) -> dict | None:
         cursor = await self._db.execute(
             """SELECT * FROM vps_metrics WHERE server_id = ?
-               ORDER BY recorded_at DESC LIMIT 1""",
+               ORDER BY recorded_at DESC, id DESC LIMIT 1""",
             (server_id,),
         )
         row = await cursor.fetchone()
         return dict(row) if row else None
+
+    async def prune_old_records(self, vps_days: int = 7, news_days: int = 30) -> tuple[int, int]:
+        """Delete old vps_metrics and news_items to prevent unbounded DB growth."""
+        cur_vps = await self._db.execute(
+            "DELETE FROM vps_metrics WHERE recorded_at < datetime('now', ?)",
+            (f"-{vps_days} days",),
+        )
+        cur_news = await self._db.execute(
+            "DELETE FROM news_items WHERE shown_at < datetime('now', ?)",
+            (f"-{news_days} days",),
+        )
+        await self._db.commit()
+        return cur_vps.rowcount, cur_news.rowcount

@@ -4,7 +4,7 @@ import asyncio
 import logging
 from datetime import datetime
 
-import httpx
+from bot.services.http import get_http_client
 
 logger = logging.getLogger(__name__)
 
@@ -72,10 +72,10 @@ class WeatherService:
         last_exc: Exception | None = None
         for attempt in range(1, _RETRY_ATTEMPTS + 1):
             try:
-                async with httpx.AsyncClient(timeout=25) as client:
-                    resp = await client.get(BASE_URL, params=params)
-                    resp.raise_for_status()
-                    data = resp.json()
+                client = get_http_client()
+                resp = await client.get(BASE_URL, params=params, timeout=25)
+                resp.raise_for_status()
+                data = resp.json()
 
                 cur = data.get("current") or {}
                 daily = data.get("daily") or {}

@@ -14,10 +14,11 @@ class TTSService:
             api_key=config.openai_api_key,
             base_url=config.openai_base_url,
         )
+        self.model = config.tts_model
 
     async def synthesize(self, text: str) -> str:
         response = await self._client.audio.speech.create(
-            model="gpt-4o-mini-tts",
+            model=self.model,
             voice="alloy",
             input=text,
         )

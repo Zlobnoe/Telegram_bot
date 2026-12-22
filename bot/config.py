@@ -34,6 +34,9 @@ class Config:
     vps_disk_threshold: float
     vps_mem_threshold: float
     vps_poll_interval: int
+    tts_model: str = "gpt-4o-mini-tts"
+    gemini_image_model: str = "gemini-2.5-flash-image"
+    vps_retention_days: int = 7
 
     @classmethod
     def from_env(cls) -> Config:
@@ -79,4 +82,7 @@ class Config:
             vps_disk_threshold=float(os.getenv("VPS_DISK_THRESHOLD", "90.0")),
             vps_mem_threshold=float(os.getenv("VPS_MEM_THRESHOLD", "90.0")),
             vps_poll_interval=int(os.getenv("VPS_POLL_INTERVAL", "300")),
+            tts_model=os.getenv("TTS_MODEL", "gpt-4o-mini-tts"),
+            gemini_image_model=os.getenv("GEMINI_IMAGE_MODEL", "gemini-2.5-flash-image"),
+            vps_retention_days=int(os.getenv("VPS_RETENTION_DAYS", "7")),
         )

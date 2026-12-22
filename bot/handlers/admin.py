@@ -146,7 +146,7 @@ async def cb_tts(callback: CallbackQuery, repo: Repository, tts: TTSService, con
         # truncate for TTS (4096 char limit for most TTS APIs)
         text = last["content"][:4096]
         ogg_path = await tts.synthesize(text)
-        await repo.log_api_usage(user_id, "tts", "tts-1")
+        await repo.log_api_usage(user_id, "tts", tts.model)
 
         audio_file = FSInputFile(ogg_path)
         await callback.message.answer_voice(audio_file)

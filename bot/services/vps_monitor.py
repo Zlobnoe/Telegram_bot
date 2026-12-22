@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from aiogram import Bot
 
@@ -14,7 +15,7 @@ logger = logging.getLogger(__name__)
 
 # One SSH session runs several lightweight commands
 METRICS_CMD = r"""
-awk '/cpu /{t=$2+$3+$4+$5+$6+$7+$8;i=$5;printf "%.1f",100*(t-i)/t}' /proc/stat
+{ head -n 1 /proc/stat; sleep 0.5; head -n 1 /proc/stat; } | awk 'NR==1{t1=$2+$3+$4+$5+$6+$7+$8;i1=$5} NR==2{t2=$2+$3+$4+$5+$6+$7+$8;i2=$5;dt=t2-t1;if(dt>0)printf "%.1f",100*(dt-(i2-i1))/dt;else printf "0.0"}'
 echo ""
 awk '/MemTotal/{t=$2}/MemAvailable/{a=$2}END{printf "%.1f %d %d",100*(t-a)/t,(t-a)/1024,t/1024}' /proc/meminfo
 echo ""
@@ -87,6 +88,7 @@ class VpsMonitorService:
     """Background service that polls VPS servers via SSH and sends alerts."""
 
     ALERT_COOLDOWN = timedelta(hours=1)
+    PRUNE_INTERVAL = timedelta(hours=6)
 
     def __init__(self, bot: Bot, repo: Repository, config: Config) -> None:
         self._bot = bot
@@ -94,6 +96,7 @@ class VpsMonitorService:
         self._config = config
         self._task: asyncio.Task | None = None
         self._last_alert: dict[str, datetime] = {}
+        self._last_prune: datetime | None = None
 
     def start(self) -> None:
         self._task = asyncio.create_task(self._loop())
@@ -107,9 +110,24 @@ class VpsMonitorService:
             except asyncio.CancelledError:
                 pass
 
+    async def _maybe_prune(self) -> None:
+        now = datetime.now(timezone.utc)
+        if self._last_prune is not None and now - self._last_prune < self.PRUNE_INTERVAL:
+            return
+        self._last_prune = now
+        try:
+            vps_del, news_del = await self._repo.prune_old_records(
+                vps_days=self._config.vps_retention_days,
+            )
+            if vps_del or news_del:
+                logger.info("Pruned old records: vps_metrics=%d, news_items=%d", vps_del, news_del)
+        except Exception:
+            logger.exception("Failed to prune old records")
+
     async def _loop(self) -> None:
         while True:
             try:
+                await self._maybe_prune()
                 servers = await self._repo.get_vps_servers()
                 if servers:
                     results = await asyncio.gather(
@@ -122,12 +140,15 @@ class VpsMonitorService:
                             logger.warning("VPS poll failed for %s: %s", alias, result)
                             await self._maybe_alert(
                                 alias,
-                                f"🔴 Сервер <b>{alias}</b> недоступен!\n<code>{result}</code>",
+                                f"🔴 Сервер <b>{html.escape(alias)}</b> недоступен!\n"
+                                f"<code>{html.escape(str(result))}</code>",
                             )
                         else:
+                            # Read previous metric BEFORE inserting the new one
+                            prev = await self._repo.get_vps_latest_metric(server["id"])
                             await self._repo.add_vps_metric(server["id"], **result)
                             await self._check_thresholds(server, result)
-                            await self._check_container_changes(server, result)
+                            await self._check_container_changes(server, result, prev)
             except Exception:
                 logger.exception("VPS monitor loop error")
 
@@ -150,7 +171,7 @@ class VpsMonitorService:
     async def _maybe_alert(self, key: str, text: str) -> None:
         if not self._config.admin_id:
             return
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc)
         last = self._last_alert.get(key)
         if last and now - last < self.ALERT_COOLDOWN:
             return
@@ -177,16 +198,17 @@ class VpsMonitorService:
             alerts.append(f"Disk {disk:.0f}% (порог {self._config.vps_disk_threshold:.0f}%)")
 
         if alerts:
-            text = f"⚠️ <b>{alias}</b> — превышены пороги:\n" + "\n".join(f"• {a}" for a in alerts)
+            text = f"⚠️ <b>{html.escape(alias)}</b> — превышены пороги:\n" + "\n".join(f"• {a}" for a in alerts)
             await self._maybe_alert(f"{alias}:thresholds", text)
 
-    async def _check_container_changes(self, server: dict, metrics: dict) -> None:
+    async def _check_container_changes(
+        self, server: dict, metrics: dict, prev: dict | None = None,
+    ) -> None:
         """Alert when a container goes from running to exited/dead."""
         new_json = metrics.get("containers_json")
         if not new_json:
             return
 
-        prev = await self._repo.get_vps_latest_metric(server["id"])
         if not prev or not prev.get("containers_json"):
             return
 
@@ -203,12 +225,12 @@ class VpsMonitorService:
             was_running = "up" in old_status.lower() or "running" in old_status.lower()
             is_down = any(s in new_status.lower() for s in ("exited", "dead", "removing"))
             if was_running and is_down:
-                alerts.append(f"📦 <code>{name}</code> → {new_status}")
+                alerts.append(f"📦 <code>{html.escape(name)}</code> → {html.escape(new_status)}")
 
         if alerts:
             alias = server["alias"]
             text = (
-                f"🔴 <b>{alias}</b> — контейнеры упали:\n"
+                f"🔴 <b>{html.escape(alias)}</b> — контейнеры упали:\n"
                 + "\n".join(alerts)
             )
             await self._maybe_alert(f"{alias}:containers", text)

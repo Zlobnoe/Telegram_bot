@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timezone
 from io import BytesIO
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import matplotlib
 matplotlib.use("Agg")
@@ -40,16 +41,24 @@ def _fmt(val: float) -> str:
     return f"{val:.0f}"
 
 
+def _to_local_dt(ts: str | datetime, tz_name: str = "UTC") -> datetime:
+    """Parse SQLite UTC timestamp and convert to target timezone."""
+    dt = datetime.fromisoformat(ts) if isinstance(ts, str) else ts
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(ZoneInfo(tz_name))
+
+
 # ── week chart ───────────────────────────────────────────
 
-def create_week_chart(records: list[dict], week_number: int, budget: float) -> BytesIO:
+def create_week_chart(
+    records: list[dict], week_number: int, budget: float, tz_name: str = "UTC",
+) -> BytesIO:
     _apply_style()
 
     daily: dict[str, float] = defaultdict(float)
     for r in records:
-        dt = r["created_at"]
-        if isinstance(dt, str):
-            dt = datetime.fromisoformat(dt)
+        dt = _to_local_dt(r["created_at"], tz_name)
         day_label = dt.strftime("%d.%m")
         daily[day_label] += r["amount"]
 
@@ -99,16 +108,16 @@ def create_week_chart(records: list[dict], week_number: int, budget: float) -> B
 
 # ── year chart ───────────────────────────────────────────
 
-def create_year_chart(records: list[dict], year: int, budget: float) -> BytesIO:
+def create_year_chart(
+    records: list[dict], year: int, budget: float, tz_name: str = "UTC",
+) -> BytesIO:
     _apply_style()
 
     monthly: dict[int, float] = defaultdict(float)
     weekly: dict[int, float] = defaultdict(float)
 
     for r in records:
-        dt = r["created_at"]
-        if isinstance(dt, str):
-            dt = datetime.fromisoformat(dt)
+        dt = _to_local_dt(r["created_at"], tz_name)
         monthly[dt.month] += r["amount"]
         weekly[r["custom_week"]] += r["amount"]
 
@@ -168,7 +177,8 @@ def create_year_chart(records: list[dict], year: int, budget: float) -> BytesIO:
 def create_vps_chart(metrics: list[dict[str, Any]], alias: str,
                      cpu_threshold: float = 85.0,
                      mem_threshold: float = 90.0,
-                     disk_threshold: float = 90.0) -> BytesIO:
+                     disk_threshold: float = 90.0,
+                     tz_name: str = "UTC") -> BytesIO:
     """Three subplots: CPU / RAM / Disk over the last 24h."""
     _apply_style()
 
@@ -179,8 +189,8 @@ def create_vps_chart(metrics: list[dict[str, Any]], alias: str,
 
     for m in metrics:
         ts = m.get("recorded_at")
-        if isinstance(ts, str):
-            ts = datetime.fromisoformat(ts)
+        if ts is not None:
+            ts = _to_local_dt(ts, tz_name).replace(tzinfo=None)
         times.append(ts)
         cpu_vals.append(m.get("cpu_pct") or 0.0)
         mem_vals.append(m.get("mem_pct") or 0.0)

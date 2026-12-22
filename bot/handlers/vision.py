@@ -7,6 +7,7 @@ from aiogram.types import Message
 
 from bot.config import Config
 from bot.database.repository import Repository
+from bot.handlers.chat import _send_response
 from bot.services.llm import LLMService
 
 logger = logging.getLogger(__name__)
@@ -38,9 +39,4 @@ async def handle_photo(message: Message, llm: LLMService, repo: Repository, conf
         await typing.edit_text("Failed to analyze image.")
         return
 
-    if len(response) <= 4096:
-        await typing.edit_text(response)
-    else:
-        await typing.delete()
-        for i in range(0, len(response), 4096):
-            await message.answer(response[i:i + 4096])
+    await _send_response(typing, message, response)

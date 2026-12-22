@@ -3,12 +3,15 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import re
 from typing import TYPE_CHECKING
 
 from openai import AsyncOpenAI
 
 from bot.config import Config
 from bot.database.repository import Repository
+from bot.services.gemini import should_extract_facts
+from bot.services.http import get_http_client
 
 if TYPE_CHECKING:
     from bot.services.gemini import GeminiService
@@ -17,6 +20,29 @@ logger = logging.getLogger(__name__)
 
 # minimum interval between message edits (Telegram rate limit)
 STREAM_EDIT_INTERVAL = 1.5
+
+_SEARCH_CUE_RE = re.compile(
+    r"(?:"
+    r"сегодня|сейчас|вчера|завтра|на\s+днях|последн\w*|актуальн\w*|свеж\w*|текущ\w*|"
+    r"новост\w*|курс\s+\w+|цен[аыуе]\b|стоимост\w*|сколько\s+стоит|погод\w*|расписан\w*|"
+    r"найди|поищи|погугл\w*|загугл\w*|в\s+интернете|в\s+сети|"
+    r"кто\s+(?:сейчас|является|выиграл|победил)|результат\w*\s+матч|сч[её]т\s+матч|"
+    r"202[5-9]|203\d|"
+    r"\b(?:today|now|yesterday|latest|current|recent|news|price|weather|score|search|google|look\s+up)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def might_need_web_search(user_message: str) -> bool:
+    """Fast local pre-filter so normal chat/code messages skip the extra should_search LLM call."""
+    text = user_message.strip()
+    if len(text) < 8:
+        return False
+    # Skip obvious code blocks / stacktraces
+    if "```" in text:
+        return False
+    return bool(_SEARCH_CUE_RE.search(text))
 
 
 class LLMService:
@@ -70,6 +96,8 @@ class LLMService:
 
     async def _extract_and_save_facts(self, user_id: int, user_message: str, assistant_response: str) -> None:
         """Ask LLM to extract personal facts from the conversation."""
+        if not should_extract_facts(user_message):
+            return
         if self._gemini:
             await self._gemini._extract_and_save_facts(user_id, user_message, assistant_response)
             return
@@ -347,12 +375,18 @@ class LLMService:
 
         except Exception as e:
             logger.warning("Responses API failed (%s), falling back to DuckDuckGo search", e)
-            # fallback: remove the user message we already added
-            await self._repo.delete_last_exchange(conv_id)
-            raise
+            # Remove only the single user message we just added (never the prior assistant reply)
+            await self._delete_last_user_message(conv_id)
+            from bot.services.search import search_and_fetch
+
+            ddg_context = await search_and_fetch(user_message)
+            return await self._chat_with_search_openai(user_id, user_message, ddg_context, on_chunk)
 
     async def should_search(self, user_message: str) -> bool:
-        """Ask LLM if web search is needed. Returns True/False."""
+        """Ask LLM if web search is needed (pre-filtered by local heuristic)."""
+        if not might_need_web_search(user_message):
+            return False
+
         if self._gemini:
             try:
                 return await self._gemini.should_search(user_message)
@@ -389,24 +423,21 @@ class LLMService:
         return await self._chat_vision_openai(user_id, image_url, caption)
 
     async def _chat_vision_openai(self, user_id: int, image_url: str, caption: str = "") -> str:
-        import base64
-        import httpx
-
         conv_id, conv = await self._ensure_conversation(user_id)
         text = caption or "What do you see in this image?"
         # Store only the caption text — Telegram URLs expire and break future calls
         await self._repo.add_message(conv_id, "user", text, content_type="vision")
 
-        # Download image and send as base64 so OpenAI can access it
-        async with httpx.AsyncClient() as http:
-            resp = await http.get(image_url, timeout=15)
-            resp.raise_for_status()
-            content_type = resp.headers.get("content-type", "image/jpeg")
-            if "octet-stream" in content_type:
-                url_lower = image_url.lower()
-                content_type = "image/png" if ".png" in url_lower else "image/jpeg"
-            b64 = base64.b64encode(resp.content).decode()
-            data_url = f"data:{content_type};base64,{b64}"
+        # Download image via shared HTTP client and send as base64 so OpenAI can access it
+        http = get_http_client()
+        resp = await http.get(image_url, timeout=15)
+        resp.raise_for_status()
+        content_type = resp.headers.get("content-type", "image/jpeg")
+        if "octet-stream" in content_type:
+            url_lower = image_url.lower()
+            content_type = "image/png" if ".png" in url_lower else "image/jpeg"
+        b64 = base64.b64encode(resp.content).decode()
+        data_url = f"data:{content_type};base64,{b64}"
 
         history = await self._repo.get_messages(conv_id, self._config.max_context_messages)
         messages = self._build_messages(conv, history)
