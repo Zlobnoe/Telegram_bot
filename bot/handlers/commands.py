@@ -165,6 +165,16 @@ def _back_kb() -> InlineKeyboardMarkup:
     ])
 
 
+_SECTION_NOTES: dict[str, str] = {
+    "homelab": (
+        "\n\n<b>🔔 Как добавить сериал на автодокачку (RuTracker):</b>\n"
+        "1. <b>Через .torrent (в 2 тапа):</b> скинь .torrent-файл с RuTracker → выбери папку → нажми «🔔 Следить за новыми сериями».\n"
+        "2. <b>По magnet или для уже скачанного сериала:</b> скинь ссылку на тему <code>viewtopic.php?t=...</code> → нажми «🔗 Привязать к #ID» (либо нажми <code>🔔 #ID</code> в /torrents).\n"
+        "<i>Бот проверяет Atom-ленту RuTracker каждые 15 мин, докачивает только новые серии (без перекачки старых) и присылает уведомление, когда серия уже в Plex. Подробнее: <code>/watch help</code></i>"
+    ),
+}
+
+
 def _section_text(key: str) -> str:
     title, commands = _SECTIONS[key]
     lines = [f"<b>{title}</b>\n"]
@@ -175,6 +185,9 @@ def _section_text(key: str) -> str:
             lines.append(f"<code>{html.escape(cmd)}</code> — {desc}")
         else:
             lines.append(f"{cmd} — {desc}")
+    note = _SECTION_NOTES.get(key)
+    if note:
+        lines.append(note)
     return "\n".join(lines)
 
 

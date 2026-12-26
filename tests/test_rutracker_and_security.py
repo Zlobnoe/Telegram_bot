@@ -7,8 +7,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from bot.database.repository import Repository
 from bot.handlers.admin import cb_model
+from bot.handlers.commands import _section_text
 from bot.handlers.expenses import _parse_amount
 from bot.handlers.tasks import _resolve_vikunja
+from bot.handlers.torrents import _WATCH_HELP_HTML
 from bot.middleware.auth import AuthMiddleware
 from bot.services.reminder import parse_remind_time
 from bot.services.rutracker import (
@@ -90,6 +92,14 @@ class TestRuTrackerParsingAndDelta(unittest.TestCase):
         added2, unwanted2 = compute_delta_plan(prev, new_renamed)
         self.assertEqual([f["name"] for f in added2], ["S01E03.mkv"])
         self.assertEqual(unwanted2, [0, 1])
+
+    def test_homelab_help_includes_rutracker_watch_guide(self) -> None:
+        homelab_html = _section_text("homelab")
+        self.assertIn("/watch", homelab_html)
+        self.assertIn("RuTracker", homelab_html)
+        self.assertIn(".torrent", homelab_html)
+        self.assertIn("Plex", homelab_html)
+        self.assertIn("viewtopic.php?t=", _WATCH_HELP_HTML)
 
 
 class TestSecurityFixes(unittest.TestCase):

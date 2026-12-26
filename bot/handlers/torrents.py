@@ -190,19 +190,38 @@ async def _prompt_folder_picker(
     )
 
 
+_WATCH_HELP_HTML = (
+    "🔔 <b>Как подключить автодокачку новых серий (RuTracker)</b>\n\n"
+    "<b>1. Самый простой способ (в 2 тапа) — через .torrent-файл:</b>\n"
+    "• Скачай <code>.torrent</code> с RuTracker и отправь его в этот чат.\n"
+    "• Выбери папку (например, 📺 Сериалы) — начнутся скачиваться вышедшие серии.\n"
+    "• Под сообщением нажми <b>«🔔 Следить за новыми сериями (RuTracker)»</b> (номер темы бот берёт из файла сам).\n\n"
+    "<b>2. Через magnet или для уже скачанного сериала:</b>\n"
+    "• Если сериал новый — сначала скинь <code>magnet:</code> и выбери папку.\n"
+    "• Затем отправь ссылку на тему <code>https://rutracker.org/forum/viewtopic.php?t=...</code> и нажми <b>«🔗 Привязать к #ID …»</b>.\n"
+    "• Либо открой /torrents, нажми <code>🔔 #ID</code> напротив сериала и пришли ссылку на тему.\n\n"
+    "<b>Как это работает дальше:</b>\n"
+    "• Каждые 15 минут бот проверяет официальную Atom-ленту RuTracker (без логина и кук).\n"
+    "• При выходе новой серии старая раздача убирается без удаления файлов, докачивается <b>только новая серия</b>, а старые не перекачиваются.\n"
+    "• Уведомление «🍿 Вышла и уже скачалась новая серия!» приходит, когда файл уже готов к просмотру в Plex.\n\n"
+    "<i>Команды: /watch — список подписок и ручная проверка, <code>/unwatch &lt;topic_id&gt;</code> — отключить.</i>"
+)
+
+
 async def _render_watches(repo: Repository) -> tuple[str, InlineKeyboardMarkup]:
     watches = await repo.list_torrent_watches()
     if not watches:
         kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="❓ Инструкция", callback_data="tr:whelp"),
             InlineKeyboardButton(text="📊 Закачки", callback_data="tr:refresh"),
         ]])
         return (
             "🔔 <b>Отслеживание сериалов (RuTracker)</b>\n\n"
             "Подписок пока нет.\n\n"
             "Как добавить:\n"
+            "• Скиньте <code>.torrent</code> с RuTracker → выберите папку → нажмите <b>«🔔 Следить»</b>\n"
             "• Нажмите <code>🔔 #ID</code> в /torrents рядом со скачанным сериалом\n"
-            "• Или просто пришлите ссылку на тему RuTracker (<code>viewtopic.php?t=...</code>)\n"
-            "• Или введите <code>/watch &lt;ссылка_на_тему&gt;</code>",
+            "• Или пришлите ссылку <code>viewtopic.php?t=...</code> прямо в чат",
             kb,
         )
 
@@ -224,6 +243,9 @@ async def _render_watches(repo: Repository) -> tuple[str, InlineKeyboardMarkup]:
 
     buttons.append([
         InlineKeyboardButton(text="🔄 Проверить сейчас", callback_data="tr:wcheck"),
+        InlineKeyboardButton(text="❓ Инструкция", callback_data="tr:whelp"),
+    ])
+    buttons.append([
         InlineKeyboardButton(text="📊 Закачки", callback_data="tr:refresh"),
     ])
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
@@ -365,6 +387,14 @@ async def cmd_watch(
     if len(parts) < 2:
         text, kb = await _render_watches(repo)
         await message.answer(text, parse_mode="HTML", reply_markup=kb)
+        return
+
+    if parts[1].lower() in ("help", "?", "инструкция"):
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="🔔 К подпискам", callback_data="tr:wlist"),
+            InlineKeyboardButton(text="📊 Закачки", callback_data="tr:refresh"),
+        ]])
+        await message.answer(_WATCH_HELP_HTML, parse_mode="HTML", reply_markup=kb)
         return
 
     topic_id = extract_rutracker_topic_id(parts[1])
@@ -608,6 +638,19 @@ async def cb_tr_watch_list(callback: CallbackQuery, config: Config, repo: Reposi
         return
     text, kb = await _render_watches(repo)
     await callback.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "tr:whelp")
+async def cb_tr_watch_help(callback: CallbackQuery, config: Config) -> None:
+    if not _is_admin(callback.from_user.id, config):
+        await callback.answer("Недоступно", show_alert=True)
+        return
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="◀️ К подпискам", callback_data="tr:wlist"),
+        InlineKeyboardButton(text="📊 Закачки", callback_data="tr:refresh"),
+    ]])
+    await callback.message.edit_text(_WATCH_HELP_HTML, parse_mode="HTML", reply_markup=kb)
     await callback.answer()
 
 
