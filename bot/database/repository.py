@@ -914,3 +914,111 @@ class Repository:
         )
         await self._db.commit()
         return cur_vps.rowcount, cur_news.rowcount
+
+    # ── torrent watches (RuTracker series auto-update) ─────
+
+    _WATCH_UPDATABLE_COLS = frozenset({
+        "forum_id",
+        "title",
+        "download_dir",
+        "last_info_hash",
+        "torrent_id",
+        "known_files_json",
+        "pending_hash",
+        "pending_new_files",
+        "pending_release",
+        "last_checked_at",
+        "last_updated_at",
+    })
+
+    async def upsert_torrent_watch(
+        self,
+        user_id: int,
+        topic_id: int,
+        *,
+        title: str = "",
+        download_dir: str = "/downloads/series",
+        last_info_hash: str = "",
+        torrent_id: int | None = None,
+        forum_id: int | None = None,
+        known_files_json: str = "[]",
+    ) -> int:
+        await self._db.execute(
+            """INSERT INTO torrent_watches
+                   (user_id, topic_id, forum_id, title, download_dir,
+                    last_info_hash, torrent_id, known_files_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(topic_id) DO UPDATE SET
+                   user_id=excluded.user_id,
+                   forum_id=COALESCE(excluded.forum_id, torrent_watches.forum_id),
+                   title=CASE WHEN excluded.title != '' THEN excluded.title ELSE torrent_watches.title END,
+                   download_dir=excluded.download_dir,
+                   last_info_hash=CASE WHEN excluded.last_info_hash != '' THEN excluded.last_info_hash ELSE torrent_watches.last_info_hash END,
+                   torrent_id=COALESCE(excluded.torrent_id, torrent_watches.torrent_id),
+                   known_files_json=CASE WHEN excluded.known_files_json != '[]' THEN excluded.known_files_json ELSE torrent_watches.known_files_json END""",
+            (
+                user_id,
+                topic_id,
+                forum_id,
+                title,
+                download_dir,
+                last_info_hash.upper(),
+                torrent_id,
+                known_files_json,
+            ),
+        )
+        await self._db.commit()
+        row = await self.get_torrent_watch_by_topic(topic_id)
+        return int(row["id"]) if row else 0
+
+    async def list_torrent_watches(self, user_id: int | None = None) -> list[dict]:
+        if user_id is not None:
+            cursor = await self._db.execute(
+                "SELECT * FROM torrent_watches WHERE user_id = ? ORDER BY created_at DESC",
+                (user_id,),
+            )
+        else:
+            cursor = await self._db.execute(
+                "SELECT * FROM torrent_watches ORDER BY created_at DESC"
+            )
+        return [dict(r) for r in await cursor.fetchall()]
+
+    async def get_torrent_watch_by_topic(self, topic_id: int) -> dict | None:
+        cursor = await self._db.execute(
+            "SELECT * FROM torrent_watches WHERE topic_id = ?", (topic_id,),
+        )
+        row = await cursor.fetchone()
+        return dict(row) if row else None
+
+    async def get_torrent_watch(self, watch_id: int) -> dict | None:
+        cursor = await self._db.execute(
+            "SELECT * FROM torrent_watches WHERE id = ?", (watch_id,),
+        )
+        row = await cursor.fetchone()
+        return dict(row) if row else None
+
+    async def update_torrent_watch(self, topic_id: int, **fields) -> None:
+        valid = {k: v for k, v in fields.items() if k in self._WATCH_UPDATABLE_COLS}
+        if not valid:
+            return
+        set_clause = ", ".join(f"{col} = ?" for col in valid)
+        values = list(valid.values()) + [topic_id]
+        await self._db.execute(
+            f"UPDATE torrent_watches SET {set_clause} WHERE topic_id = ?",
+            values,
+        )
+        await self._db.commit()
+
+    async def delete_torrent_watch(self, id_or_topic: int, user_id: int | None = None) -> bool:
+        if user_id is not None:
+            cursor = await self._db.execute(
+                "DELETE FROM torrent_watches WHERE (id = ? OR topic_id = ?) AND user_id = ?",
+                (id_or_topic, id_or_topic, user_id),
+            )
+        else:
+            cursor = await self._db.execute(
+                "DELETE FROM torrent_watches WHERE id = ? OR topic_id = ?",
+                (id_or_topic, id_or_topic),
+            )
+        await self._db.commit()
+        return cursor.rowcount > 0

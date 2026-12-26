@@ -98,18 +98,18 @@ async def _get_user_gcal(
 
 async def _parse_natural(text: str, config: Config) -> dict | None:
     """Use LLM to parse natural language into a structured gcal command."""
-    client = AsyncOpenAI(api_key=config.openai_api_key, base_url=config.openai_base_url)
     now = _now_local(config.timezone).strftime(f"%Y-%m-%d %H:%M ({config.timezone})")
     try:
-        resp = await client.chat.completions.create(
-            model="gpt-4o-mini",
-            messages=[
-                {"role": "system", "content": PARSE_PROMPT.format(now=now)},
-                {"role": "user", "content": text},
-            ],
-            temperature=0,
-            max_tokens=200,
-        )
+        async with AsyncOpenAI(api_key=config.openai_api_key, base_url=config.openai_base_url) as client:
+            resp = await client.chat.completions.create(
+                model="gpt-4o-mini",
+                messages=[
+                    {"role": "system", "content": PARSE_PROMPT.format(now=now)},
+                    {"role": "user", "content": text},
+                ],
+                temperature=0,
+                max_tokens=200,
+            )
         raw = resp.choices[0].message.content.strip()
         # strip markdown fences if present
         if raw.startswith("```"):

@@ -108,6 +108,8 @@ _SECTIONS = {
         "🏠 Homelab (Transmission + Vikunja)",
         [
             ("/torrents", "Статус закачек Transmission (или скинь magnet / .torrent)"),
+            ("/watch [url]", "Автодокачка новых серий с RuTracker"),
+            ("/unwatch <topic_id>", "Отключить отслеживание темы RuTracker"),
             ("/tasks", "Открытые задачи Vikunja"),
             ("/task <текст>", "Создать задачу (или ответь /task на сообщение)"),
             ("/task projects", "Выбрать проект Vikunja по умолчанию"),
@@ -267,6 +269,10 @@ async def cmd_model(message: Message, repo: Repository, config: Config) -> None:
     # direct usage: /model gpt-4o
     if len(parts) >= 2:
         model_name = parts[1].strip()
+        is_admin = config.admin_id is not None and message.from_user.id == config.admin_id
+        if not is_admin and model_name not in config.available_models:
+            await message.answer("Эта модель недоступна. Выберите модель из списка /model.")
+            return
         conv = await repo.get_active_conversation(message.from_user.id)
         if conv is None:
             await repo.create_conversation(message.from_user.id, model_name)

@@ -11,6 +11,12 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY bot/ bot/
 COPY skills/ skills/
 
+RUN useradd -u 1000 -m -s /usr/sbin/nologin appuser && \
+    mkdir -p /data && \
+    chown -R 1000:1000 /app /data
+
 VOLUME /data
+
+USER 1000:1000
 
 CMD ["python", "-m", "bot.main"]

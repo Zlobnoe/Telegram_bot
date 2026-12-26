@@ -61,6 +61,11 @@ async def handle_url_message(message: Message, llm: LLMService, repo: Repository
 
 async def _summarize_url(message: Message, url: str, llm: LLMService, user_id: int) -> None:
     """Fetch URL content and summarize it."""
+    limit_msg = await llm.check_limits(user_id)
+    if limit_msg:
+        await message.answer(limit_msg)
+        return
+
     typing = await message.answer("📄 Загружаю страницу…")
 
     try:

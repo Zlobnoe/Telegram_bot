@@ -67,6 +67,26 @@ def parse_remind_time(text: str) -> tuple[datetime, str] | None:
     text = text.strip()
     now = datetime.now(timezone.utc).replace(tzinfo=None)
 
+    max_delta = timedelta(days=3650)
+
+    def _build_delta(amount: int, kind: str) -> timedelta | None:
+        if amount <= 0:
+            return None
+        try:
+            if kind == "sec":
+                d = timedelta(seconds=amount)
+            elif kind == "min":
+                d = timedelta(minutes=amount)
+            elif kind == "hour":
+                d = timedelta(hours=amount)
+            elif kind == "day":
+                d = timedelta(days=amount)
+            else:
+                return None
+        except OverflowError:
+            return None
+        return d if d <= max_delta else None
+
     # Russian: "через X минут/часов/дней ..."
     m = re.match(
         r"(?:через\s+)?(\d+)\s*(мин(?:ут[аыу]?)?|час(?:а|ов)?|дн(?:ей|я)?|день|сек(?:унд[аыу]?)?)\s+(.+)",
@@ -78,16 +98,18 @@ def parse_remind_time(text: str) -> tuple[datetime, str] | None:
         reminder_text = m.group(3)
 
         if unit.startswith("сек"):
-            delta = timedelta(seconds=amount)
+            delta = _build_delta(amount, "sec")
         elif unit.startswith("мин"):
-            delta = timedelta(minutes=amount)
+            delta = _build_delta(amount, "min")
         elif unit.startswith("час"):
-            delta = timedelta(hours=amount)
+            delta = _build_delta(amount, "hour")
         elif unit.startswith("дн") or unit == "день":
-            delta = timedelta(days=amount)
+            delta = _build_delta(amount, "day")
         else:
             return None
 
+        if delta is None:
+            return None
         return now + delta, reminder_text
 
     # English: "in X minutes/hours/days ..."
@@ -101,16 +123,18 @@ def parse_remind_time(text: str) -> tuple[datetime, str] | None:
         reminder_text = m.group(3)
 
         if unit.startswith("sec"):
-            delta = timedelta(seconds=amount)
+            delta = _build_delta(amount, "sec")
         elif unit.startswith("min"):
-            delta = timedelta(minutes=amount)
+            delta = _build_delta(amount, "min")
         elif unit.startswith("hour"):
-            delta = timedelta(hours=amount)
+            delta = _build_delta(amount, "hour")
         elif unit.startswith("day"):
-            delta = timedelta(days=amount)
+            delta = _build_delta(amount, "day")
         else:
             return None
 
+        if delta is None:
+            return None
         return now + delta, reminder_text
 
     return None

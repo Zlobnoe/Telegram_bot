@@ -20,6 +20,11 @@ async def handle_image(message: Message, llm: LLMService) -> None:
         return
 
     prompt = parts[1].strip()
+    limit_msg = await llm.check_limits(message.from_user.id)
+    if limit_msg:
+        await message.answer(limit_msg)
+        return
+
     typing = await message.answer("🎨 Generating image…")
 
     try:

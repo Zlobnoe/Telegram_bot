@@ -25,7 +25,7 @@ echo "==> [2/5] Copying prod DB to staging volume (${PROD_VOL} -> ${STAGING_VOL}
 docker run --rm \
   -v "${PROD_VOL}:/source:ro" \
   -v "${STAGING_VOL}:/target" \
-  alpine sh -c "cp /source/bot.db /target/bot.db && echo '  DB copied OK'"
+  alpine sh -c "cp /source/bot.db /target/bot.db && chown -R 1000:1000 /target && echo '  DB copied OK'"
 
 echo "==> [3/5] Clearing pending reminders in staging DB..."
 docker run --rm \

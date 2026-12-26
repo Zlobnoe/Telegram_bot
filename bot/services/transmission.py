@@ -76,7 +76,13 @@ class TransmissionService:
         self._admin_id = admin_id
         self._task: asyncio.Task | None = None
         self._known_done: dict[int, bool] = {}
+        self._suppressed_hashes: set[str] = set()
         self._initialized = False
+
+    def suppress_completion_for_hash(self, info_hash: str) -> None:
+        h = (info_hash or "").strip().upper()
+        if h:
+            self._suppressed_hashes.add(h)
 
     async def _rpc(self, method: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {"method": method}
@@ -130,13 +136,34 @@ class TransmissionService:
         args = await self._rpc("torrent-get", {
             "fields": [
                 "id", "name", "status", "percentDone", "rateDownload", "rateUpload",
-                "eta", "totalSize", "leftUntilDone", "errorString", "isFinished", "downloadDir",
+                "eta", "totalSize", "sizeWhenDone", "leftUntilDone", "errorString",
+                "isFinished", "downloadDir", "hashString", "comment",
             ]
         })
         torrents = args.get("torrents", [])
         # Show active downloads first, then newest IDs
         torrents.sort(key=lambda t: (t.get("percentDone", 0) >= 1.0, -(t.get("id", 0))))
         return torrents
+
+    async def get_torrent_details(self, ident: int | str) -> dict[str, Any] | None:
+        args = await self._rpc("torrent-get", {
+            "ids": [ident],
+            "fields": [
+                "id", "name", "hashString", "status", "percentDone",
+                "totalSize", "sizeWhenDone", "leftUntilDone", "downloadDir",
+                "comment", "files", "fileStats",
+            ],
+        })
+        torrents = args.get("torrents", [])
+        return torrents[0] if torrents else None
+
+    async def set_files_unwanted(self, ident: int | str, file_indices: list[int]) -> None:
+        if not file_indices:
+            return
+        await self._rpc("torrent-set", {"ids": [ident], "files-unwanted": list(file_indices)})
+
+    async def remove_torrent_keep_data(self, ident: int | str) -> None:
+        await self._rpc("torrent-remove", {"ids": [ident], "delete-local-data": False})
 
     async def move_torrent(self, torrent_id: int, download_dir: str) -> None:
         await self._rpc(
@@ -185,13 +212,19 @@ class TransmissionService:
         for t in torrents:
             tid = int(t["id"])
             current_ids.add(tid)
-            total = int(t.get("totalSize") or 0)
+            total = int(t.get("sizeWhenDone") or t.get("totalSize") or 0)
             left = int(t.get("leftUntilDone") or 0)
             is_done = total > 0 and (left == 0 or float(t.get("percentDone") or 0) >= 1.0)
+            info_hash = str(t.get("hashString") or "").upper()
 
             prev_done = self._known_done.get(tid)
             if self._initialized and prev_done is False and is_done:
-                completed_now.append(t)
+                if info_hash and info_hash in self._suppressed_hashes:
+                    self._suppressed_hashes.discard(info_hash)
+                else:
+                    completed_now.append(t)
+            elif is_done and info_hash in self._suppressed_hashes:
+                self._suppressed_hashes.discard(info_hash)
             self._known_done[tid] = is_done
 
         # Clean up removed torrents

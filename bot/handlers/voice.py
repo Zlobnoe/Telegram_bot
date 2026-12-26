@@ -23,6 +23,11 @@ async def handle_voice(message: Message, llm: LLMService, stt: STTService, repo:
     user = message.from_user
     await repo.upsert_user(user.id, user.username, user.first_name)
 
+    limit_msg = await llm.check_limits(user.id)
+    if limit_msg:
+        await message.answer(limit_msg)
+        return
+
     typing = await message.answer("🎤 Transcribing…")
 
     fd, ogg_path = tempfile.mkstemp(suffix=".ogg")

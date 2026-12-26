@@ -169,4 +169,23 @@ CREATE TABLE IF NOT EXISTS vps_metrics (
     recorded_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_vps_metrics ON vps_metrics(server_id, recorded_at);
+
+CREATE TABLE IF NOT EXISTS torrent_watches (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id            INTEGER NOT NULL REFERENCES users(id),
+    topic_id           INTEGER NOT NULL UNIQUE,
+    forum_id           INTEGER DEFAULT NULL,
+    title              TEXT NOT NULL DEFAULT '',
+    download_dir       TEXT NOT NULL DEFAULT '/downloads/series',
+    last_info_hash     TEXT NOT NULL DEFAULT '',
+    torrent_id         INTEGER DEFAULT NULL,
+    known_files_json   TEXT NOT NULL DEFAULT '[]',
+    pending_hash       TEXT DEFAULT NULL,
+    pending_new_files  TEXT DEFAULT NULL,
+    pending_release    TEXT DEFAULT NULL,
+    last_checked_at    TIMESTAMP DEFAULT NULL,
+    last_updated_at    TIMESTAMP DEFAULT NULL,
+    created_at         TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_torrent_watches_topic ON torrent_watches(topic_id);
 """

@@ -13,8 +13,7 @@ from urllib.parse import urljoin
 import feedparser
 from bs4 import BeautifulSoup
 
-from bot.services.http import get_http_client
-from bot.services.search import HEADERS, MAX_REDIRECTS, fetch_page_text, is_safe_url
+from bot.services.search import MAX_HTTP_BODY_BYTES, fetch_page_text, is_safe_url, safe_fetch_text
 
 if TYPE_CHECKING:
     from bot.database.repository import Repository
@@ -60,21 +59,8 @@ _STOP_WORDS = {
 
 
 async def _fetch_url_text(url: str, timeout: float = 12.0) -> str:
-    """Fetch URL body via shared httpx client with SSRF-checked redirects."""
-    client = get_http_client()
-    current = url
-    for _ in range(MAX_REDIRECTS + 1):
-        if not is_safe_url(current):
-            logger.warning("Blocked fetch to non-public URL: %s", current)
-            return ""
-        resp = await client.get(current, headers=HEADERS, timeout=timeout, follow_redirects=False)
-        if resp.is_redirect and "location" in resp.headers:
-            current = urljoin(current, resp.headers["location"])
-            continue
-        resp.raise_for_status()
-        return resp.text
-    logger.warning("Too many redirects fetching %s", url)
-    return ""
+    """Fetch URL body via shared httpx client with DNS SSRF check and strict size cap."""
+    return await safe_fetch_text(url, timeout=timeout, max_bytes=MAX_HTTP_BODY_BYTES)
 
 
 async def resolve_news_source(raw: str) -> tuple[str, str]:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import html
 import json
 import logging
+import re
 import secrets
 from io import BytesIO
 
@@ -17,11 +18,16 @@ from aiogram.types import (
 from bot.config import Config
 from bot.database.repository import Repository
 from bot.services.charts import create_vps_chart
+from bot.services.vps_monitor import get_ssh_known_hosts
 
 logger = logging.getLogger(__name__)
 router = Router()
 
-DANGEROUS_KEYWORDS = ("rm ", "kill ", "reboot", "shutdown", "drop ", "mkfs", "dd ")
+_DANGEROUS_CMD_RE = re.compile(
+    r"(?:^|[;&|()\s/])(rm|kill|pkill|killall|reboot|shutdown|poweroff|halt|init|drop|mkfs|dd|fdisk|parted)(?:$|[\s;&|()])"
+    r"|\bfind\b[^\n]*\s-delete\b",
+    re.IGNORECASE,
+)
 _PENDING_EXEC: dict[str, tuple[str, str]] = {}
 _MAX_PENDING_EXEC = 100
 
@@ -211,7 +217,17 @@ async def _cmd_vps_add(message: Message, parts: list[str], repo: Repository) -> 
     alias = tokens[1]
     host = tokens[2]
     user = tokens[3]
-    port = int(tokens[4]) if len(tokens) > 4 else 22
+    if len(tokens) > 4:
+        try:
+            port = int(tokens[4])
+        except ValueError:
+            await message.answer("Некорректный порт. Укажите число от 1 до 65535.")
+            return
+        if not (1 <= port <= 65535):
+            await message.answer("Порт должен быть в диапазоне 1–65535.")
+            return
+    else:
+        port = 22
 
     try:
         await repo.add_vps_server(alias, host, port, user)
@@ -258,7 +274,7 @@ async def _cmd_vps_exec(message: Message, parts: list[str], repo: Repository, co
         return
 
     # Confirm dangerous commands via inline button (short token to stay under 64-byte Telegram limit)
-    if any(kw in cmd.lower() for kw in DANGEROUS_KEYWORDS):
+    if _DANGEROUS_CMD_RE.search(cmd):
         token = _store_pending_exec(alias, cmd)
         kb = InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(
@@ -289,7 +305,7 @@ async def _run_exec(message: Message, server: dict, cmd: str, config: Config) ->
             port=server["port"],
             username=server["user"],
             client_keys=[config.vps_ssh_key_path],
-            known_hosts=None,
+            known_hosts=get_ssh_known_hosts(config),
             connect_timeout=15,
         ) as conn:
             result = await conn.run(cmd, timeout=60)

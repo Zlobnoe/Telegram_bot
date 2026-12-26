@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import logging
 from typing import Any, Awaitable, Callable, Union
 
@@ -42,22 +43,27 @@ class AuthMiddleware(BaseMiddleware):
         await repo.upsert_user(user.id, user.username, user.first_name)
 
         if self._admin_id and not await repo.is_user_pending(user_id):
-            await repo.set_user_pending(user_id)
             bot: Bot = event.bot
-            username = f"@{user.username}" if user.username else "no username"
-            await bot.send_message(
-                self._admin_id,
-                f"🆕 New user wants access:\n\n"
-                f"Name: {user.first_name or ''} {user.last_name or ''}\n"
-                f"Username: {username}\n"
-                f"ID: <code>{user.id}</code>",
-                parse_mode="HTML",
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                    [
-                        InlineKeyboardButton(text="✅ Approve", callback_data=f"approve:{user.id}"),
-                        InlineKeyboardButton(text="❌ Deny", callback_data=f"deny:{user.id}"),
-                    ]
-                ]),
-            )
+            first = html.escape(user.first_name or "")
+            last = html.escape(user.last_name or "")
+            username = html.escape(f"@{user.username}") if user.username else "no username"
+            try:
+                await bot.send_message(
+                    self._admin_id,
+                    f"🆕 New user wants access:\n\n"
+                    f"Name: {first} {last}\n"
+                    f"Username: {username}\n"
+                    f"ID: <code>{user.id}</code>",
+                    parse_mode="HTML",
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                        [
+                            InlineKeyboardButton(text="✅ Approve", callback_data=f"approve:{user.id}"),
+                            InlineKeyboardButton(text="❌ Deny", callback_data=f"deny:{user.id}"),
+                        ]
+                    ]),
+                )
+                await repo.set_user_pending(user_id)
+            except Exception:
+                logger.warning("Failed to notify admin about pending user %d", user_id, exc_info=True)
 
         await event.answer("⏳ Your access request has been sent to the admin. Please wait for approval.")

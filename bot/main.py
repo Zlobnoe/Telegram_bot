@@ -18,6 +18,7 @@ from bot.services.reminder import ReminderService
 from bot.services.gcal import create_gcal_service, create_gcal_registry
 from bot.services.gcal_digest import GCalDigestService
 from bot.services.http import close_http_client
+from bot.services.rutracker import RuTrackerWatchService
 from bot.services.transmission import TransmissionService
 from bot.services.vikunja import VikunjaService
 from bot.services.weather import WeatherService
@@ -91,7 +92,12 @@ async def main() -> None:
         if config.transmission_rpc_url else None
     )
     vikunja_service = VikunjaService()
+    rutracker_service = (
+        RuTrackerWatchService(repo, transmission_service, bot=bot, admin_id=config.admin_id)
+        if transmission_service is not None else None
+    )
     dp["transmission"] = transmission_service
+    dp["rutracker"] = rutracker_service
     dp["vikunja"] = vikunja_service
 
     # reminder scheduler
@@ -157,6 +163,7 @@ async def main() -> None:
         BotCommand(command="news_mute", description="Стоп-слова и скрытые темы новостей"),
         BotCommand(command="news_remove", description="Удалить источник новостей"),
         BotCommand(command="torrents", description="Закачки Transmission"),
+        BotCommand(command="watch", description="Следить за новыми сериями на RuTracker"),
         BotCommand(command="tasks", description="Задачи Vikunja"),
         BotCommand(command="task", description="Создать задачу в Vikunja"),
         BotCommand(command="vps", description="Мониторинг серверов"),
@@ -175,6 +182,8 @@ async def main() -> None:
     reminder_service.start()
     if transmission_service is not None:
         transmission_service.start()
+    if rutracker_service is not None:
+        rutracker_service.start()
 
     # VPS monitoring (starts only if asyncssh is available)
     vps_monitor = VpsMonitorService(bot, repo, config)
@@ -189,6 +198,8 @@ async def main() -> None:
     finally:
         await gcal_digest.stop()
         await reminder_service.stop()
+        if rutracker_service is not None:
+            await rutracker_service.stop()
         if transmission_service is not None:
             await transmission_service.stop()
         await vps_monitor.stop()

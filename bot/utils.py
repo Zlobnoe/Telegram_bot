@@ -8,6 +8,14 @@ from aiogram.types import Message, InlineKeyboardMarkup
 logger = logging.getLogger(__name__)
 
 
+def _replace_md_link(match: re.Match) -> str:
+    label, raw_url = match.group(1), match.group(2).strip()
+    if raw_url.lower().startswith(("http://", "https://", "tg://")):
+        safe_url = raw_url.replace('"', "&quot;")
+        return f'<a href="{safe_url}">{label}</a>'
+    return label
+
+
 def md_to_html(text: str) -> str:
     """Convert common Markdown to Telegram HTML.
 
@@ -28,8 +36,8 @@ def md_to_html(text: str) -> str:
     text = re.sub(r"(?<!\w)_([^_]+?)_(?!\w)", r"<i>\1</i>", text)
     # strikethrough ~~text~~
     text = re.sub(r"~~(.+?)~~", r"<s>\1</s>", text)
-    # links [text](url)
-    text = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r'<a href="\2">\1</a>', text)
+    # links [text](url) — allow only safe schemes and escape quotes inside href
+    text = re.sub(r"\[([^\]]+)\]\(((?:[^()]+|\([^()]*\))+)\)", _replace_md_link, text)
     # headers ### text → bold
     text = re.sub(r"^#{1,6}\s+(.+)$", r"<b>\1</b>", text, flags=re.MULTILINE)
     return text

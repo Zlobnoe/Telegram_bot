@@ -21,6 +21,7 @@ from bot.services.news import (
     resolve_news_source,
     summarize_news_item,
 )
+from bot.services.search import resolve_and_check_url
 
 logger = logging.getLogger(__name__)
 router = Router()
@@ -105,6 +106,10 @@ async def cmd_news_add(message: Message, repo: Repository) -> None:
         await message.answer(
             "Не удалось распознать источник. Укажите http(s):// URL, @telegram_канал, r/subreddit или YouTube-канал."
         )
+        return
+
+    if not await resolve_and_check_url(url):
+        await message.answer("Этот URL недоступен или указывает на внутренний/непубличный адрес.")
         return
 
     row_id = await repo.add_news_source(message.from_user.id, url, name)
@@ -279,6 +284,11 @@ async def cb_news_unmute(callback: CallbackQuery, repo: Repository) -> None:
 @router.message(Command("news"))
 async def cmd_news(message: Message, repo: Repository, llm: LLMService) -> None:
     user_id = message.from_user.id
+    limit_msg = await llm.check_limits(user_id)
+    if limit_msg:
+        await message.answer(limit_msg)
+        return
+
     sources = await repo.list_news_sources(user_id)
     if not sources:
         await message.answer(
@@ -331,6 +341,11 @@ async def cb_news_summarize(callback: CallbackQuery, repo: Repository, llm: LLMS
     item = await repo.get_news_item(item_id, callback.from_user.id)
     if not item:
         await callback.answer("Новость не найдена", show_alert=True)
+        return
+
+    limit_msg = await llm.check_limits(callback.from_user.id)
+    if limit_msg:
+        await callback.answer(limit_msg[:200], show_alert=True)
         return
 
     await callback.answer("📝 Готовлю пересказ…")

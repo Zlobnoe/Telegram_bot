@@ -4,6 +4,7 @@ import asyncio
 import html
 import json
 import logging
+import os
 from datetime import datetime, timedelta, timezone
 
 from aiogram import Bot
@@ -12,6 +13,23 @@ from bot.config import Config
 from bot.database.repository import Repository
 
 logger = logging.getLogger(__name__)
+
+_warned_no_known_hosts = False
+
+
+def get_ssh_known_hosts(config) -> str | None:
+    """Return known_hosts file path if populated, otherwise warn once and fall back to None."""
+    global _warned_no_known_hosts
+    kh_path = getattr(config, "vps_known_hosts_path", None)
+    if kh_path and os.path.isfile(kh_path) and os.path.getsize(kh_path) > 0:
+        return kh_path
+    if not _warned_no_known_hosts:
+        logger.warning(
+            "VPS known_hosts file not found or empty (%s) — SSH host key verification disabled",
+            kh_path,
+        )
+        _warned_no_known_hosts = True
+    return None
 
 # One SSH session runs several lightweight commands
 METRICS_CMD = r"""
@@ -162,7 +180,7 @@ class VpsMonitorService:
             port=server["port"],
             username=server["user"],
             client_keys=[self._config.vps_ssh_key_path],
-            known_hosts=None,
+            known_hosts=get_ssh_known_hosts(self._config),
             connect_timeout=15,
         ) as conn:
             result = await conn.run(METRICS_CMD, check=True, timeout=30)

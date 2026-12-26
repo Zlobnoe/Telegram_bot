@@ -76,6 +76,10 @@ async def cb_model(callback: CallbackQuery, repo: Repository, config: Config) ->
     model_name = callback.data.split(":", 1)[1]
     user_id = callback.from_user.id
 
+    if not _is_admin(user_id, config) and model_name not in config.available_models:
+        await callback.answer("Эта модель недоступна.", show_alert=True)
+        return
+
     conv = await repo.get_active_conversation(user_id)
     if conv is None:
         await repo.create_conversation(user_id, model_name)
@@ -106,6 +110,11 @@ async def cb_conv(callback: CallbackQuery, repo: Repository) -> None:
 async def cb_retry(callback: CallbackQuery, llm: LLMService, config: Config) -> None:
     user_id = callback.from_user.id
 
+    limit_msg = await llm.check_limits(user_id)
+    if limit_msg:
+        await callback.answer(limit_msg[:200], show_alert=True)
+        return
+
     await callback.answer("Regenerating…")
     await callback.message.edit_text("🔄 Regenerating…")
 
@@ -127,8 +136,16 @@ async def cb_retry(callback: CallbackQuery, llm: LLMService, config: Config) -> 
 # ── callback: TTS last response ──────────────────────────
 
 @router.callback_query(F.data == "tts_last")
-async def cb_tts(callback: CallbackQuery, repo: Repository, tts: TTSService, config: Config) -> None:
+async def cb_tts(
+    callback: CallbackQuery, repo: Repository, tts: TTSService, config: Config, llm: LLMService | None = None,
+) -> None:
     user_id = callback.from_user.id
+
+    if llm is not None:
+        limit_msg = await llm.check_limits(user_id)
+        if limit_msg:
+            await callback.answer(limit_msg[:200], show_alert=True)
+            return
 
     conv = await repo.get_active_conversation(user_id)
     if not conv:

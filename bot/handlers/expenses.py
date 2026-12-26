@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import logging
+import math
 from datetime import datetime, timezone
 from io import StringIO
 from zoneinfo import ZoneInfo
@@ -34,12 +35,15 @@ class ExpState(StatesGroup):
 # ── helpers ──────────────────────────────────────────────
 
 def _parse_amount(text: str) -> float | None:
-    """Parse a number from user input (supports comma as decimal separator)."""
+    """Parse a finite number from user input (supports comma as decimal separator)."""
     text = text.strip().replace(",", ".")
     try:
-        return float(text)
+        val = float(text)
     except ValueError:
         return None
+    if not math.isfinite(val):
+        return None
+    return val
 
 
 async def _ensure_settings(repo: Repository, user_id: int) -> dict:
@@ -97,6 +101,9 @@ async def handle_expense_input(message: Message, repo: Repository, state: FSMCon
     amount = _parse_amount(message.text)
     if amount is None:
         await message.answer("Это не число. Введите сумму расхода или /cancel для выхода.")
+        return
+    if amount <= 0 or amount > 1_000_000_000:
+        await message.answer("Сумма должна быть положительным числом (до 1 000 000 000).")
         return
 
     user_id = message.from_user.id
@@ -256,7 +263,7 @@ async def cmd_budget(message: Message, repo: Repository) -> None:
     # /budget AMOUNT
     if len(parts) >= 2:
         amount = _parse_amount(parts[1])
-        if amount is None or amount < 0:
+        if amount is None or amount < 0 or amount > 1_000_000_000:
             await message.answer("Укажите корректную сумму: /budget 25000")
             return
         old_budget = settings["weekly_budget"]

@@ -14,6 +14,7 @@ from bot.database.repository import Repository
 from bot.handlers.chat import _send_response, make_stream_editor
 from bot.handlers.torrents import MAGNET_RE
 from bot.services.llm import LLMService
+from bot.services.search import resolve_and_check_url
 from bot.services.vikunja import VikunjaService
 
 logger = logging.getLogger(__name__)
@@ -23,10 +24,30 @@ _PENDING_FWD: dict[str, str] = {}
 _MAX_PENDING_FWD = 100
 
 
+def _is_admin(user_id: int, config: Config) -> bool:
+    admin_id = getattr(config, "admin_id", None)
+    return admin_id is not None and user_id == admin_id
+
+
 async def _resolve_vikunja(user_id: int, repo: Repository, config: Config) -> dict:
     saved = await repo.get_vikunja_settings(user_id)
-    base_url = (saved["base_url"] if saved and saved.get("base_url") else "") or (config.vikunja_url or "")
-    api_token = (saved["api_token"] if saved and saved.get("api_token") else "") or (config.vikunja_api_token or "")
+    admin_id = getattr(config, "admin_id", None)
+    allow_global = admin_id is None or user_id == admin_id
+
+    saved_url = (saved["base_url"] if saved and saved.get("base_url") else "").rstrip("/")
+    saved_token = saved["api_token"] if saved and saved.get("api_token") else ""
+    global_url = (getattr(config, "vikunja_url", None) or "").rstrip("/")
+    global_token = getattr(config, "vikunja_api_token", None) or ""
+
+    base_url = saved_url or (global_url if allow_global else "")
+    # Never pair the global admin API token with a custom/different URL (prevents token exfiltration)
+    if saved_token:
+        api_token = saved_token
+    elif allow_global and global_token and (not saved_url or saved_url == global_url):
+        api_token = global_token
+    else:
+        api_token = ""
+
     proj_id = int(saved["default_project_id"]) if saved else 0
     proj_name = (saved["default_project"] or "") if saved else ""
     return {
@@ -148,8 +169,19 @@ async def cmd_task(
         if not new_url.startswith(("http://", "https://")):
             await message.answer("URL должен начинаться с http:// или https://")
             return
+        if not _is_admin(user_id, config) and not await resolve_and_check_url(new_url):
+            await message.answer("Недопустимый URL сервера Vikunja (внутренние адреса запрещены).")
+            return
+        saved = await repo.get_vikunja_settings(user_id)
+        prev_url = (saved["base_url"] if saved and saved.get("base_url") else "").rstrip("/")
+        # Reset stored token if switching to a different host to prevent token leakage
+        kept_token = saved["api_token"] if (saved and prev_url == new_url) else ""
         await repo.upsert_vikunja_settings(
-            user_id, new_url, cfg["api_token"], cfg["default_project_id"], cfg["default_project"],
+            user_id,
+            new_url,
+            kept_token,
+            cfg["default_project_id"] if prev_url == new_url else 0,
+            cfg["default_project"] if prev_url == new_url else "",
         )
         await message.answer(f"✅ Адрес Vikunja сохранён: <code>{html.escape(new_url)}</code>", parse_mode="HTML")
         return
@@ -362,6 +394,10 @@ async def cb_vikunja(
         return
 
     if action == "ai":
+        limit_msg = await llm.check_limits(user_id)
+        if limit_msg:
+            await callback.answer(limit_msg[:200], show_alert=True)
+            return
         text_val = _PENDING_FWD.pop(arg, None)
         if not text_val:
             await callback.answer("Сообщение устарело", show_alert=True)
